@@ -41,10 +41,10 @@ def _timing(db: Any, stage: str) -> dict[str, Any]:
     }
 
 
-def estimate_inputs(db: Any, batches: list[list[dict[str, Any]]]) -> dict[str, Any]:
+def estimate_inputs(db: Any, batches: list[list[dict[str, Any]]], *, start_stage: str = "adjacent", force_direct: bool = False) -> dict[str, Any]:
     framed_batches = [[item for item in batch if item.get("frames")] for batch in batches]
-    checks = sum(len(workflow._plan_grouping_adjacent_checks(batch)) for batch in framed_batches)
-    direct_enabled = workflow.settings.grouping_direct_enabled
+    checks = sum(len(workflow._plan_grouping_adjacent_checks(batch)) for batch in framed_batches) if start_stage == "adjacent" else 0
+    direct_enabled = start_stage != "expand" and (force_direct or workflow.settings.grouping_direct_enabled)
     chunks = sum(_chunk_count(batch, workflow._grouping_gemini_max_images_per_request()) for batch in framed_batches) if direct_enabled else 0
     adjacent = _timing(db, "adjacent")
     direct = _timing(db, "direct")
@@ -69,7 +69,10 @@ def estimate_inputs(db: Any, batches: list[list[dict[str, Any]]]) -> dict[str, A
 
 def preview_grouping(db: Any, *, mode: str, batch_id: int | None = None,
                      location_id: int | None = None, start_time: str | None = None,
-                     end_time: str | None = None) -> dict[str, Any]:
+                     end_time: str | None = None, start_stage: str = "adjacent") -> dict[str, Any]:
+    from . import grouping_rerun
+
+    grouping_rerun.validate_stage(start_stage)
     if mode == "retry":
         if batch_id is None:
             raise ValueError("Batch ID is required.")
@@ -96,7 +99,19 @@ def preview_grouping(db: Any, *, mode: str, batch_id: int | None = None,
                 frames = workflow._first_trigger_frame_payload(workflow._frame_urls_from_trigger_frame_asset(row))
                 if frames:
                     by_id[int(row["trigger_id"])] = {**row, "frames": frames}
-        result = estimate_inputs(db, [sorted(by_id.values(), key=lambda item: workflow._coerce_datetime_value(item.get("trigger_time")) or workflow.datetime.min)])
+        available = grouping_rerun.options(db, batch)
+        selected = next(option for option in available if option["stage"] == start_stage)
+        if not selected["enabled"]:
+            raise ValueError(selected["reason"])
+        plan = grouping_rerun.prepare(db, batch, start_stage)
+        seed = plan["rerun_seed"]
+        if seed:
+            remaining = set(seed["remaining_trigger_ids"]) - set(seed.get("issues") or [])
+            by_id = {key: value for key, value in by_id.items() if key in remaining}
+        result = estimate_inputs(db, [sorted(by_id.values(), key=lambda item: workflow._coerce_datetime_value(item.get("trigger_time")) or workflow.datetime.min)],
+                                 start_stage=start_stage, force_direct=True)
+        result.update(start_stage=start_stage, rerun_options=available, stages=selected["stages"], can_run=True)
+        result["note"] += " Expand runs after the selected stage; Expand time is not included in this estimate. Earlier-stage groups are retained."
         result["note"] += " Retry inputs include currently available frames in this batch's window; retrieval still in progress can change them."
         return result
 

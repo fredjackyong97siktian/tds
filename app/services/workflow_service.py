@@ -1199,6 +1199,12 @@ def _record_gemini_log_cost(db: Session, script_run_id: int, gemini_log: Mapping
     }
 
 
+class ProviderRefusalError(RuntimeError):
+    """A provider explicitly rejected the request; resending is not a parse retry."""
+
+    meta: dict[str, Any] | None = None
+
+
 def _extract_json_object(text_value: str) -> dict[str, Any]:
     text_value = str(text_value or "").strip()
     if text_value.startswith("```"):
@@ -1217,6 +1223,8 @@ def _extract_json_object(text_value: str) -> dict[str, Any]:
         if isinstance(parsed, dict):
             return parsed
     preview = text_value[:300] if text_value else "(empty response)"
+    if re.search(r"\b(?:the )?request was rejected because it was considered high risk\b", text_value, re.IGNORECASE):
+        raise ProviderRefusalError(f"Provider rejected the request as high risk; automatic retries stopped. Response: {preview!r}")
     raise ValueError(f"Model response did not contain a JSON object. Got: {preview!r}")
 
 
@@ -1870,9 +1878,8 @@ def _call_openrouter_vision_summary(
     parsed = json.loads(raw_body)
     choices = parsed.get("choices") or []
     message_content = str(((choices[0] or {}).get("message") or {}).get("content") or "") if choices else ""
-    result = _extract_json_object(message_content)
     raw_usage = parsed.get("usage") or {}
-    return result, {
+    meta = {
         "provider": "tds_api_openrouter",
         "model": model_name,
         "image_count": len(image_urls),
@@ -1889,6 +1896,15 @@ def _call_openrouter_vision_summary(
             "actual_cost_usd": raw_usage.get("cost"),
         },
     }
+    message = ((choices[0] or {}).get("message") or {}) if choices else {}
+    try:
+        if message.get("refusal") or (choices and choices[0].get("finish_reason") == "content_filter"):
+            raise ProviderRefusalError("Provider rejected the request (refusal/content filter); automatic retries stopped.")
+        result = _extract_json_object(message_content)
+    except ProviderRefusalError as exc:
+        exc.meta = meta
+        raise
+    return result, meta
 
 
 def _openrouter_usage_cost(openrouter_meta: Mapping[str, Any]) -> tuple[float | None, dict[str, Any]]:
@@ -7609,7 +7625,9 @@ def _call_vision_with_retry(
                 exc, (http.client.HTTPException, URLError, ConnectionError, TimeoutError, ValueError)
             )
             outcome = (
-                "timeout"
+                "provider_refusal"
+                if isinstance(exc, ProviderRefusalError)
+                else "timeout"
                 if isinstance(exc, TimeoutError)
                 else "malformed_response"
                 if isinstance(exc, ValueError)
@@ -7627,6 +7645,10 @@ def _call_vision_with_retry(
                 "error": str(exc),
                 "request": request_detail,
             }
+            if isinstance(exc, ProviderRefusalError) and exc.meta:
+                entry["response"] = {"raw_response": exc.meta.get("raw_response"), "raw_usage": exc.meta.get("raw_usage")}
+                if db is not None and script_run_id is not None:
+                    _record_grouping_cost(db, script_run_id, exc.meta)
             attempt_log.append(entry)
             _replace(placeholder_index, entry)
             last_exc = exc
@@ -7660,6 +7682,8 @@ def _call_vision_with_retry(
             meta = {**meta, "retry_attempts": attempt_log}
         return result, meta
     assert last_exc is not None
+    if isinstance(last_exc, ProviderRefusalError):
+        raise last_exc
     raise RuntimeError(
         json.dumps({"description": description, "attempts": attempt_log}, default=str, indent=2)
     ) from last_exc
@@ -8002,6 +8026,8 @@ def _mark_open_entry_or_unknown(
 
 
 def _run_gemini_grouping_for_batch(db: Session, *, batch_id: int) -> tuple[dict[str, Any], dict[str, Any], int]:
+    from . import grouping_rerun
+
     batch = repositories.get_grouping_batch(db, batch_id)
     # A deliberate manual Retry (see _retry_grouping_batch_now_locked) stashes
     # this flag in result_payload right before requeueing, specifically to
@@ -8018,6 +8044,20 @@ def _run_gemini_grouping_for_batch(db: Session, *, batch_id: int) -> tuple[dict[
     _refresh_grouping_item_frame_payloads(db, batch=batch)
     items = repositories.list_grouping_items(db, batch_id)
     items = list({int(item["trigger_id"]): item for item in items}.values())
+    batch_result_payload = grouping_rerun.object_payload(batch_result_payload)
+    start_stage = batch_result_payload.get("rerun_start_stage")
+    checkpoints = dict(batch_result_payload.get("stage_checkpoints") or {})
+    input_trigger_ids = sorted(int(item["trigger_id"]) for item in items)
+    seed = None
+    if start_stage in {"direct", "expand"}:
+        seed = grouping_rerun.validate_checkpoint(batch_result_payload.get("rerun_seed"), input_trigger_ids)
+
+    def checkpoint(stage, **state):
+        # Detach mutable groups before Expand appends to the final result.
+        checkpoints[stage] = json.loads(json.dumps({"version": 1, "input_trigger_ids": input_trigger_ids, **state}, default=str))
+        repositories.update_grouping_batch(db, batch_id, {"result_payload": {
+            **batch_result_payload, "stage_checkpoints": checkpoints,
+        }})
     trigger_inputs: list[dict[str, Any]] = []
     for item in items:
         trigger = repositories.get_trigger(db, int(item["trigger_id"]))
@@ -8120,23 +8160,44 @@ def _run_gemini_grouping_for_batch(db: Session, *, batch_id: int) -> tuple[dict[
     # _run_grouping_adjacent_pass docstring. As a byproduct of these same
     # calls, also learn - per frame, not just per trigger - which images
     # actually show a person at all.
-    (
-        trigger_inputs,
-        adjacent_groups,
-        adjacent_notes,
-        adjacent_metas,
-        adjacent_frame_presence_by_trigger,
-        adjacent_best_frames_by_trigger,
-        adjacent_script_run_id,
-    ) = _run_grouping_adjacent_pass(
-        db,
-        batch_id=batch_id,
-        location_id=batch.get("location_id"),
-        trigger_inputs=trigger_inputs,
-        model_name=model_name,
-        resize_scale=resize_scale,
-        allow_resume=allow_adjacent_resume,
-    )
+    if seed:
+        used_ids = {value for group in seed["groups"] for value in group["entry"] + group["exit"]}
+        missing_ids = used_ids - {int(row["trigger_id"]) for row in trigger_inputs}
+        if missing_ids:
+            raise ValueError("Retained groups no longer have usable frames. Rerun from Adjacent first.")
+        trigger_inputs = [row for row in trigger_inputs if int(row["trigger_id"]) in seed["remaining_trigger_ids"]]
+        adjacent_groups = seed["groups"]
+        adjacent_notes = [*seed.get("notes", []), f"Rerun from {start_stage}; earlier grouping stages retained."]
+        adjacent_metas = []
+        adjacent_frame_presence_by_trigger = {int(key): value for key, value in seed.get("frame_presence", {}).items()}
+        adjacent_best_frames_by_trigger = {int(key): value for key, value in seed.get("best_frames", {}).items()}
+        adjacent_script_run_id = seed.get("adjacent_script_run_id")
+        issue_trigger_ids.update(seed.get("issues") or [])
+        normalized_open_entries.update(seed.get("open_entries") or [])
+        normalized_unknown.update(seed.get("unknown") or [])
+    else:
+        (
+            trigger_inputs,
+            adjacent_groups,
+            adjacent_notes,
+            adjacent_metas,
+            adjacent_frame_presence_by_trigger,
+            adjacent_best_frames_by_trigger,
+            adjacent_script_run_id,
+        ) = _run_grouping_adjacent_pass(
+            db,
+            batch_id=batch_id,
+            location_id=batch.get("location_id"),
+            trigger_inputs=trigger_inputs,
+            model_name=model_name,
+            resize_scale=resize_scale,
+            allow_resume=allow_adjacent_resume,
+        )
+        checkpoint("adjacent", groups=adjacent_groups,
+                   remaining_trigger_ids=[int(row["trigger_id"]) for row in trigger_inputs],
+                   notes=adjacent_notes, issues=sorted(issue_trigger_ids),
+                   frame_presence=adjacent_frame_presence_by_trigger, best_frames=adjacent_best_frames_by_trigger,
+                   adjacent_script_run_id=adjacent_script_run_id)
     normalized_groups.extend(adjacent_groups)
     for adjacent_group in adjacent_groups:
         grouped_trigger_ids.update(adjacent_group["entry"])
@@ -8160,7 +8221,7 @@ def _run_gemini_grouping_for_batch(db: Session, *, batch_id: int) -> tuple[dict[
     # _run_grouping_text_pass docstring. Off by default (grouping_text_enabled)
     # until the structured-attribute pre-filter's multi-person gap is closed -
     # see that setting's own comment in config.py.
-    if settings.grouping_text_enabled:
+    if settings.grouping_text_enabled and start_stage != "expand":
         (
             trigger_inputs,
             text_groups,
@@ -8260,7 +8321,7 @@ def _run_gemini_grouping_for_batch(db: Session, *, batch_id: int) -> tuple[dict[
         session_id=None,
         trigger_id=None,
         script_name="grouping",
-        model_name=_grouping_model_name_label(db),
+        model_name=_grouping_stage_label(db, "summary") if start_stage == "expand" else _grouping_model_name_label(db),
         status="running",
         command=SCRIPT_RUN_COMMAND_REDACTED,
         runner_payload={
@@ -8268,6 +8329,8 @@ def _run_gemini_grouping_for_batch(db: Session, *, batch_id: int) -> tuple[dict[
             "location_id": batch.get("location_id"),
             "adjacent_script_run_id": adjacent_script_run_id,
             "text_script_run_id": text_script_run_id,
+            "rerun_start_stage": start_stage,
+            "retained_direct_script_run_id": seed.get("direct_script_run_id") if seed else None,
         },
     )
     repositories.update_grouping_batch(db, batch_id, {"script_run_id": script_run_id})
@@ -8331,7 +8394,7 @@ def _run_gemini_grouping_for_batch(db: Session, *, batch_id: int) -> tuple[dict[
                 exit_claims.pop(trigger_id, None)
 
         chunk_index = 0
-        if settings.grouping_direct_enabled:
+        if start_stage != "expand" and (settings.grouping_direct_enabled or start_stage in {"adjacent", "direct"}):
             while pending_triggers:
                 chunk_index += 1
                 # Reserve enough budget for at least one unseen trigger so a pile-up of
@@ -8486,6 +8549,9 @@ def _run_gemini_grouping_for_batch(db: Session, *, batch_id: int) -> tuple[dict[
                             gemini_resize_scale=resize_scale,
                             script_run_id=script_run_id,
                         )
+                    except ProviderRefusalError:
+                        # A rejection is not an unknown-customer result or a transient chunk failure.
+                        raise
                     except Exception as exc:
                         # A truly empty/unparseable response (e.g. _extract_json_object's
                         # "did not contain a JSON object" on an empty completion) is provider
@@ -8803,7 +8869,7 @@ def _run_gemini_grouping_for_batch(db: Session, *, batch_id: int) -> tuple[dict[
                             carry_forward_entries.pop(trigger_id, None)
                     else:
                         carry_forward_entries.pop(trigger_id, None)
-        else:
+        elif start_stage != "expand":
             # Temporary diagnostic bypass (grouping_direct_enabled=False) - skip
             # the chunk-scan stage entirely; everything adjacent didn't resolve
             # falls straight through to repair instead. Identity-bearing pending
@@ -8819,6 +8885,12 @@ def _run_gemini_grouping_for_batch(db: Session, *, batch_id: int) -> tuple[dict[
                 f"{len(pending_triggers)} trigger(s) left by adjacent were passed straight to repair."
             )
 
+        checkpoint("direct", groups=normalized_groups,
+                   remaining_trigger_ids=[int(row["trigger_id"]) for row in expand_trigger_inputs
+                                          if int(row["trigger_id"]) not in grouped_trigger_ids],
+                   notes=notes, issues=sorted(issue_trigger_ids), open_entries=sorted(normalized_open_entries),
+                   unknown=sorted(normalized_unknown), adjacent_script_run_id=adjacent_script_run_id,
+                   direct_script_run_id=seed.get("direct_script_run_id") if start_stage == "expand" and seed else script_run_id)
         from . import grouping_expand
         expand_groups, expand_diagnostics, expand_notes = grouping_expand.run(
             db, batch_id=batch_id, location_id=int(batch["location_id"]),
@@ -8860,6 +8932,8 @@ def _run_gemini_grouping_for_batch(db: Session, *, batch_id: int) -> tuple[dict[
             "issues": sorted(issue_trigger_ids),
             "frame_retrieval_issue_trigger_ids": sorted(frame_retrieval_issue_trigger_ids),
             "notes": notes,
+            "stage_checkpoints": checkpoints,
+            "rerun_start_stage": start_stage,
             "diagnostics": {
                 "mode": _grouping_model_name_label(db),
                 "temporary_runpod_grouping_disabled": True,
@@ -9127,7 +9201,7 @@ def _grouping_batch_is_stale(batch: dict[str, Any]) -> bool:
     return age_minutes is not None and age_minutes >= _GROUPING_BATCH_STALE_MINUTES
 
 
-def retry_grouping_batch_now(db: Session, *, batch_id: int) -> dict[str, Any]:
+def retry_grouping_batch_now(db: Session, *, batch_id: int, start_stage: str = "adjacent") -> dict[str, Any]:
     # Theft-confidence analysis reads this batch's result_payload once into
     # memory, then spends minutes looping over it group-by-group calling AI
     # models. A retry resets result_payload and deletes confidence results
@@ -9144,13 +9218,17 @@ def retry_grouping_batch_now(db: Session, *, batch_id: int) -> dict[str, Any]:
             f"Theft-confidence analysis is still running for grouping batch {batch_id} - try retrying again shortly."
         )
     try:
-        return _retry_grouping_batch_now_locked(db, batch_id=batch_id)
+        return _retry_grouping_batch_now_locked(db, batch_id=batch_id, start_stage=start_stage)
     finally:
         _release_theft_confidence_lock(lock_conn, batch_id)
 
 
-def _retry_grouping_batch_now_locked(db: Session, *, batch_id: int) -> dict[str, Any]:
+def _retry_grouping_batch_now_locked(db: Session, *, batch_id: int, start_stage: str = "adjacent") -> dict[str, Any]:
+    from . import grouping_rerun
+
+    grouping_rerun.validate_stage(start_stage)
     batch = repositories.get_grouping_batch(db, batch_id)
+    rerun_payload = grouping_rerun.prepare(db, batch, start_stage)
     status = str(batch.get("status") or "").strip().lower()
     # A stage's own script_run row (adjacent/direct/repair) can be left stuck
     # at 'running' forever if its dispatch subprocess was force-killed rather
@@ -9254,13 +9332,15 @@ def _retry_grouping_batch_now_locked(db: Session, *, batch_id: int) -> dict[str,
         batch=batch,
         issue_reason_for_frame_assets="Rerun queued for grouping batch.",
         allow_adjacent_resume=False,
+        rerun_payload=rerun_payload,
     )
     return {
         "ok": True,
         "batch_id": batch_id,
         "status": "pending",
         "queued": True,
-        "message": "Grouping batch queued for background rerun.",
+        "message": f"Grouping batch queued: {' -> '.join(grouping_rerun.STAGES[grouping_rerun.STAGES.index(start_stage):])}.",
+        "start_stage": start_stage,
         **reset_details,
     }
 
@@ -9272,6 +9352,7 @@ def _reset_grouping_batch_for_requeue(
     batch: dict[str, Any],
     issue_reason_for_frame_assets: str,
     allow_adjacent_resume: bool = True,
+    rerun_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Shared tail of both the manual stale-retry path and the grouping
     worker's own force-kill recovery (see force_recover_killed_grouping_batch)
@@ -9303,8 +9384,8 @@ def _reset_grouping_batch_for_requeue(
         )
     deleted_confidence_count = repositories.delete_filter_confidence_results_for_batch(db, batch_id)
     reset_batch = repositories.reset_grouping_batch_for_retry(db, batch_id)
-    if not allow_adjacent_resume:
-        reset_batch = repositories.update_grouping_batch(db, batch_id, {"result_payload": {"resume_allowed": False}})
+    if not allow_adjacent_resume or rerun_payload:
+        reset_batch = repositories.update_grouping_batch(db, batch_id, {"result_payload": rerun_payload or {"resume_allowed": False}})
     refreshed_count = _refresh_grouping_item_frame_payloads(db, batch=batch)
     # reset_grouping_batch_for_retry's own UPDATE only matches a fixed list of
     # statuses - if the batch's actual status isn't in that list (confirmed

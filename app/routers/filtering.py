@@ -56,6 +56,11 @@ class GroupingPreviewPayload(BaseModel):
     location_id: int | None = None
     start_time: str | None = None
     end_time: str | None = None
+    start_stage: Literal["adjacent", "direct", "expand"] = "adjacent"
+
+
+class GroupingRetryPayload(BaseModel):
+    start_stage: Literal["adjacent", "direct", "expand"] = "adjacent"
 
 
 class SelfGroupingGroupPayload(BaseModel):
@@ -438,8 +443,10 @@ def score_confidence_for_group(
 
 
 @router.post("/grouping-batches/{batch_id}/retry")
-def retry_grouping_batch(batch_id: int, db: Session = Depends(get_transaction_db)) -> dict[str, Any]:
+def retry_grouping_batch(batch_id: int, payload: GroupingRetryPayload | None = None,
+                         db: Session = Depends(get_transaction_db)) -> dict[str, Any]:
     try:
-        return workflow_service.retry_grouping_batch_now(db, batch_id=batch_id)
+        return workflow_service.retry_grouping_batch_now(db, batch_id=batch_id,
+            start_stage=payload.start_stage if payload else "adjacent")
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

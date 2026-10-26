@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 from unittest.mock import Mock, patch
 
 from app.services import grouping_estimate as estimate
+from app.services import grouping_rerun
 from app.services import workflow_service as workflow
 
 
@@ -65,7 +66,7 @@ class GroupingEstimateTests(unittest.TestCase):
         item = trigger(1, identity=True)
         item["frame_payload"] = {"frames": item.pop("frames")}
         db = Mock()
-        with patch.object(estimate.repositories, "get_grouping_batch", return_value={}), patch.object(estimate.repositories, "list_grouping_estimate_triggers", return_value=[item]), patch.object(estimate, "estimate_inputs", return_value={"trigger_count": 1, "note": ""}) as calculate:
+        with patch.object(grouping_rerun, "options", return_value=[{"stage": "adjacent", "enabled": True, "stages": list(grouping_rerun.STAGES)}]), patch.object(grouping_rerun, "prepare", return_value={"rerun_seed": None}), patch.object(estimate.repositories, "get_grouping_batch", return_value={}), patch.object(estimate.repositories, "list_grouping_estimate_triggers", return_value=[item]), patch.object(estimate, "estimate_inputs", return_value={"trigger_count": 1, "note": ""}) as calculate:
             result = estimate.preview_grouping(db, mode="retry", batch_id=7)
         self.assertEqual(result["trigger_count"], 1)
         self.assertTrue(calculate.call_args.args[1][0][0]["frames"])
@@ -106,7 +107,7 @@ class GroupingEstimateTests(unittest.TestCase):
         for row in rows:
             row["trigger_frames"] = row.pop("frames")
         batch = {"location_id": 2, "window_start": rows[0]["trigger_time"], "window_end": rows[1]["trigger_time"] + timedelta(seconds=1)}
-        with patch.object(estimate.repositories, "get_grouping_batch", return_value=batch), patch.object(estimate.repositories, "list_grouping_estimate_triggers", return_value=[{**rows[0], "frame_payload": {"frames": []}}]), patch.object(estimate.repositories, "list_trigger_frame_assets_for_window", return_value=rows), patch.object(estimate, "estimate_inputs", return_value={"note": ""}) as calculate:
+        with patch.object(grouping_rerun, "options", return_value=[{"stage": "adjacent", "enabled": True, "stages": list(grouping_rerun.STAGES)}]), patch.object(grouping_rerun, "prepare", return_value={"rerun_seed": None}), patch.object(estimate.repositories, "get_grouping_batch", return_value=batch), patch.object(estimate.repositories, "list_grouping_estimate_triggers", return_value=[{**rows[0], "frame_payload": {"frames": []}}]), patch.object(estimate.repositories, "list_trigger_frame_assets_for_window", return_value=rows), patch.object(estimate, "estimate_inputs", return_value={"note": ""}) as calculate:
             estimate.preview_grouping(Mock(), mode="retry", batch_id=7)
         self.assertEqual([item["trigger_id"] for item in calculate.call_args.args[1][0]], [1, 2])
         self.assertTrue(all(item["frames"] for item in calculate.call_args.args[1][0]))
