@@ -102,7 +102,7 @@ def capture_sequence(db: Any, *, location_id: int, trigger: dict[str, Any],
                                    "another retrieval is still busy. No capture or AI request was started.")
             waited_seconds = round(monotonic() - waiting_since, 3)
             try:
-                completed = subprocess.run(command, capture_output=True, text=True,
+                completed = workflow.retrieval_lease.run_capture(command, capture_output=True, text=True,
                                            timeout=max(1, int(workflow.settings.retrieval_ffmpeg_timeout_seconds)))
             finally:
                 workflow._release_retrieval_ffmpeg_lock(lock)

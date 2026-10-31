@@ -48,7 +48,7 @@ from ..spaces import (
     upload_private_file,
 )
 from .. import vector_repositories
-from . import jev_pipeline
+from . import jev_pipeline, retrieval_lease
 from ..storage import (
     alert_tmp_video_path,
     build_spaces_object_key,
@@ -4117,47 +4117,37 @@ def _seconds_to_nearest_transaction(db: Session, session_id: int, anchor_time: d
     return min(abs((value - anchor_time).total_seconds()) for value in transaction_times)
 
 
-_RETRIEVAL_FFMPEG_LOCK_NAME = "tds_retrieval_ffmpeg"
+_RETRIEVAL_FFMPEG_LOCK_NAME = retrieval_lease.LOCK_NAME
 
 
-def _acquire_retrieval_ffmpeg_lock(*, wait_seconds: int) -> Connection | None:
-    # VideoRetrievalWorker enforces "exactly one ffmpeg process at a time" for
-    # its own queued jobs (see video_retrieval_worker.py), but an ad-hoc
-    # direct capture - kiosk transaction probe frames, carry-evidence
-    # re-check probes - calls ffmpeg immediately, entirely outside that
-    # queue. This MySQL named lock is what actually keeps the two from
-    # hitting the NVR at the same time. Same raw-Connection pattern as
-    # _try_acquire_theft_confidence_lock below - GET_LOCK/RELEASE_LOCK must
-    # run on the exact same physical connection, which an ORM Session's own
-    # transaction lifecycle doesn't guarantee.
-    deadline = time.monotonic() + max(0, wait_seconds)
-    conn = transactional_engine.connect()
-    try:
-        while True:
-            # GET_LOCK(180) exceeds PyMySQL's 30-second read timeout when
-            # another retrieval owns the slot. Wait in Python, not in SQL.
-            acquired_row = conn.execute(
-                text("select get_lock(:lock_name, :wait_seconds) as acquired"),
-                {"lock_name": _RETRIEVAL_FFMPEG_LOCK_NAME, "wait_seconds": 0},
-            ).mappings().first()
-            acquired = (acquired_row or {}).get("acquired")
-            if acquired is None:
-                raise RuntimeError("MySQL could not check the shared NVR/FFmpeg lock.")
-            if int(acquired) == 1:
-                return conn
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                conn.close()
-                return None
-            time.sleep(min(1.0, remaining))
-    except BaseException:
+class RetrievalSlotBusy(RuntimeError):
+    """No NVR work started; the claimed job should return to the queue."""
+
+
+def _retrieval_ffmpeg_lock_owner(db: Session) -> int | None:
+    row = db.execute(text("select is_used_lock(:lock_name) as owner_connection_id"),
+                     {"lock_name": _RETRIEVAL_FFMPEG_LOCK_NAME}).mappings().first()
+    if row is None:
+        raise RuntimeError("MySQL did not return the shared NVR/FFmpeg lock state.")
+    owner = (row or {}).get("owner_connection_id")
+    return int(owner) if owner is not None else None
+
+
+def _acquire_retrieval_ffmpeg_lock(*, wait_seconds: int) -> retrieval_lease.RetrievalLease | None:
+    return retrieval_lease.acquire(wait_seconds=wait_seconds,
+                                   max_hold_seconds=max(60, settings.retrieval_stale_seconds))
+
+
+def _release_retrieval_ffmpeg_lock(conn: Connection | retrieval_lease.RetrievalLease) -> None:
+    if isinstance(conn, retrieval_lease.RetrievalLease):
         conn.close()
-        raise
-
-
-def _release_retrieval_ffmpeg_lock(conn: Connection) -> None:
+        return
     try:
         conn.execute(text("select release_lock(:lock_name)"), {"lock_name": _RETRIEVAL_FFMPEG_LOCK_NAME})
+    except BaseException:
+        # Never return a connection with an unreleased named lock to the pool.
+        conn.invalidate()
+        raise
     finally:
         conn.close()
 
@@ -4214,7 +4204,7 @@ def _capture_snapshot_frame(
             ),
         }
     try:
-        completed = subprocess.run(
+        completed = retrieval_lease.run_capture(
             command,
             capture_output=True,
             text=True,
@@ -14922,6 +14912,7 @@ def _run_trigger_frame_retrieval_job(
         model_name="dahua_rtsp_playback:trigger_frames",
         status="running",
         command=SCRIPT_RUN_COMMAND_REDACTED,
+        runner_payload={"video_asset_id": video_asset_id, "location_id": location_id},
     )
     stdout_parts: list[str] = []
     stderr_parts: list[str] = []
@@ -14948,7 +14939,7 @@ def _run_trigger_frame_retrieval_job(
         )
         completed_stderr = ""
         try:
-            completed = subprocess.run(
+            completed = retrieval_lease.run_capture(
                 command,
                 capture_output=True,
                 text=True,
@@ -14979,7 +14970,7 @@ def _run_trigger_frame_retrieval_job(
             for index, offset_seconds, local_path in missing_batch_paths:
                 fallback_command = _build_frame_capture_command(rtsp_url, offset_seconds, local_path)
                 try:
-                    completed = subprocess.run(
+                    completed = retrieval_lease.run_capture(
                         fallback_command,
                         capture_output=True,
                         text=True,
@@ -15072,6 +15063,8 @@ def _run_trigger_frame_retrieval_job(
             stdout_log="\n".join(part for part in stdout_parts if part),
             stderr_log=str(exc),
         )
+        if isinstance(exc, retrieval_lease.RetrievalLeaseLost):
+            raise
     finally:
         db.close()
 
@@ -15107,12 +15100,14 @@ def _run_video_retrieval_job(
         model_name=f"dahua_rtsp_playback:{settings.dahua_output_video_codec}",
         status="running",
         command=SCRIPT_RUN_COMMAND_REDACTED,
+        runner_payload={"video_asset_id": video_asset_id, "location_id": location_id},
     )
     try:
         target_path = Path(output_path)
         target_path.parent.mkdir(parents=True, exist_ok=True)
         command = _build_retrieval_command(rtsp_url, target_path)
-        completed = subprocess.run(command, capture_output=True, text=True)
+        completed = retrieval_lease.run_capture(command, capture_output=True, text=True,
+                                               timeout=max(60, settings.retrieval_stale_seconds))
         status = "success" if completed.returncode == 0 else "failed"
         source_upload_url = f"/api/v1/videos/assets/{video_asset_id}/content"
         source_file_path = output_path
@@ -15196,16 +15191,17 @@ def _run_video_retrieval_job(
             stdout_log="",
             stderr_log=str(exc),
         )
+        if isinstance(exc, retrieval_lease.RetrievalLeaseLost):
+            raise
     finally:
         db.close()
 
 
 def start_trigger_frame_asset_retrieval_job(job: TriggerFrameAssetRetrievalQueued) -> None:
-    lock_conn = _acquire_retrieval_ffmpeg_lock(wait_seconds=settings.retrieval_ffmpeg_lock_wait_seconds)
+    # Queued jobs defer rather than occupying a subprocess for a 180s lock wait.
+    lock_conn = _acquire_retrieval_ffmpeg_lock(wait_seconds=0)
     if lock_conn is None:
-        raise RuntimeError(
-            f"Could not get exclusive ffmpeg/NVR access within {settings.retrieval_ffmpeg_lock_wait_seconds}s."
-        )
+        raise RetrievalSlotBusy("Waiting for exclusive ffmpeg/NVR access; another retrieval owns the slot. No capture started.")
     try:
         _run_trigger_frame_asset_retrieval_job(job)
     finally:
@@ -15270,7 +15266,7 @@ def _run_trigger_frame_asset_retrieval_job(job: TriggerFrameAssetRetrievalQueued
             output_pattern=output_pattern,
         )
         try:
-            completed = subprocess.run(
+            completed = retrieval_lease.run_capture(
                 command,
                 capture_output=True,
                 text=True,
@@ -15299,7 +15295,7 @@ def _run_trigger_frame_asset_retrieval_job(job: TriggerFrameAssetRetrievalQueued
             for index, offset_seconds, local_path in missing_batch_paths:
                 fallback_command = _build_frame_capture_command(job.rtsp_url, offset_seconds, local_path)
                 try:
-                    completed = subprocess.run(
+                    completed = retrieval_lease.run_capture(
                         fallback_command,
                         capture_output=True,
                         text=True,
@@ -15371,6 +15367,8 @@ def _run_trigger_frame_asset_retrieval_job(job: TriggerFrameAssetRetrievalQueued
             stdout_log="\n".join(part for part in stdout_parts if part),
             stderr_log="\n".join(part for part in stderr_parts if part) or str(exc),
         )
+        if isinstance(exc, retrieval_lease.RetrievalLeaseLost):
+            raise
     finally:
         db.close()
 
@@ -15381,13 +15379,11 @@ def start_video_retrieval_job(job: VideoRetrievalQueued) -> None:
     # already exclusive within VideoRetrievalWorker's own single-slot queue,
     # so there's no extra serialization cost, and it guarantees an ad-hoc
     # direct capture (kiosk probe, carry-evidence re-check) can never overlap
-    # with it either. If the lock can't be acquired in time, this raises and
-    # the job is picked back up by the worker's own stale-job reset.
-    lock_conn = _acquire_retrieval_ffmpeg_lock(wait_seconds=settings.retrieval_ffmpeg_lock_wait_seconds)
+    # with it either. Contention returns the job to its queue without waiting
+    # for stale-job recovery or spending a capture attempt.
+    lock_conn = _acquire_retrieval_ffmpeg_lock(wait_seconds=0)
     if lock_conn is None:
-        raise RuntimeError(
-            f"Could not get exclusive ffmpeg/NVR access within {settings.retrieval_ffmpeg_lock_wait_seconds}s."
-        )
+        raise RetrievalSlotBusy("Waiting for exclusive ffmpeg/NVR access; another retrieval owns the slot. No capture started.")
     try:
         if job.status == "not_retrieved" and job.section == "entrance" and job.retrieval_mode != "full_video":
             _run_trigger_frame_retrieval_job(

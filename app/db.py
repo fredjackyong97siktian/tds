@@ -2,6 +2,7 @@ from collections.abc import Generator
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import NullPool
 
 from .config import settings
 
@@ -31,6 +32,15 @@ vector_engine = create_engine(
     pool_pre_ping=True,
     pool_recycle=1800,
     connect_args={"connect_timeout": 10},
+)
+
+# A named-lock session must never return to the ordinary application pool.
+# Short socket deadlines let its watchdog fail closed before its idle expiry.
+retrieval_lock_engine = create_engine(
+    settings.transactional_database_url,
+    future=True,
+    poolclass=NullPool,
+    connect_args={"connect_timeout": 3, "read_timeout": 3, "write_timeout": 3},
 )
 
 TransactionalSessionLocal = sessionmaker(

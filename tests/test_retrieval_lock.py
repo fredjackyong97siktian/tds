@@ -9,72 +9,29 @@ class RetrievalLockTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
-        self.now = 0.0
         self.conn = Mock()
-        self.stack.enter_context(patch.object(workflow.transactional_engine, "connect", return_value=self.conn))
-        self.stack.enter_context(patch.object(workflow.time, "monotonic", side_effect=lambda: self.now))
-        self.sleep = self.stack.enter_context(patch.object(workflow.time, "sleep", side_effect=self.advance))
 
-    def advance(self, seconds):
-        self.now += seconds
-
-    def availability(self, predicate):
-        def execute(*args, **kwargs):
-            result = Mock()
-            result.mappings.return_value.first.return_value = {"acquired": int(predicate())}
-            return result
-        self.conn.execute.side_effect = execute
-
-    def test_idle_slot_is_acquired_immediately_on_the_connection_that_is_returned(self):
-        self.availability(lambda: True)
-        self.assertIs(workflow._acquire_retrieval_ffmpeg_lock(wait_seconds=180), self.conn)
-        self.sleep.assert_not_called()
-        self.conn.close.assert_not_called()
-
-    def test_busy_retrieval_can_take_more_than_mysql_read_timeout_without_long_sql_wait(self):
-        self.availability(lambda: self.now >= 61)
-        self.assertIs(workflow._acquire_retrieval_ffmpeg_lock(wait_seconds=180), self.conn)
-        self.assertEqual(self.now, 61)
-        self.assertTrue(all(call.args[1]["wait_seconds"] == 0 for call in self.conn.execute.call_args_list))
-        self.conn.close.assert_not_called()
-
-    def test_timeout_closes_connection_and_never_claims_the_busy_slot(self):
-        self.availability(lambda: False)
-        self.assertIsNone(workflow._acquire_retrieval_ffmpeg_lock(wait_seconds=180))
-        self.assertEqual(self.now, 180)
-        self.conn.close.assert_called_once()
-
-    def test_zero_wait_only_checks_once(self):
-        self.availability(lambda: False)
-        self.assertIsNone(workflow._acquire_retrieval_ffmpeg_lock(wait_seconds=0))
-        self.conn.execute.assert_called_once()
-        self.sleep.assert_not_called()
-
-    def test_database_failure_closes_connection(self):
-        self.conn.execute.side_effect = RuntimeError("database unavailable")
-        with self.assertRaisesRegex(RuntimeError, "database unavailable"):
-            workflow._acquire_retrieval_ffmpeg_lock(wait_seconds=180)
-        self.conn.close.assert_called_once()
-
-    def test_null_lock_result_is_an_error_not_an_idle_slot(self):
-        self.conn.execute.return_value.mappings.return_value.first.return_value = {"acquired": None}
-        with self.assertRaisesRegex(RuntimeError, "could not check"):
-            workflow._acquire_retrieval_ffmpeg_lock(wait_seconds=180)
-        self.conn.close.assert_called_once()
+    def test_acquisition_uses_guarded_connection_and_bounded_total_lifetime(self):
+        with patch.object(workflow.retrieval_lease, "acquire", return_value=self.conn) as acquire:
+            self.assertIs(workflow._acquire_retrieval_ffmpeg_lock(wait_seconds=180), self.conn)
+        acquire.assert_called_once_with(wait_seconds=180,
+            max_hold_seconds=max(60, workflow.settings.retrieval_stale_seconds))
 
     def test_release_uses_same_connection_and_closes_it_even_on_error(self):
         self.conn.execute.side_effect = RuntimeError("database unavailable")
         with self.assertRaises(RuntimeError):
             workflow._release_retrieval_ffmpeg_lock(self.conn)
         self.assertIn("release_lock", str(self.conn.execute.call_args.args[0]))
+        self.conn.invalidate.assert_called_once()
         self.conn.close.assert_called_once()
 
     def test_frame_worker_cannot_bypass_the_shared_slot(self):
-        with patch.object(workflow, "_acquire_retrieval_ffmpeg_lock", return_value=None), \
+        with patch.object(workflow, "_acquire_retrieval_ffmpeg_lock", return_value=None) as acquire, \
              patch.object(workflow, "_run_trigger_frame_asset_retrieval_job") as run:
-            with self.assertRaisesRegex(RuntimeError, "exclusive ffmpeg/NVR"):
+            with self.assertRaisesRegex(workflow.RetrievalSlotBusy, "exclusive ffmpeg/NVR"):
                 workflow.start_trigger_frame_asset_retrieval_job(Mock())
         run.assert_not_called()
+        acquire.assert_called_once_with(wait_seconds=0)
 
     def test_frame_worker_releases_slot_even_if_retrieval_fails(self):
         job, lock = Mock(), Mock()
@@ -87,11 +44,20 @@ class RetrievalLockTests(unittest.TestCase):
         release.assert_called_once_with(lock)
 
     def test_video_worker_cannot_bypass_the_shared_slot(self):
-        with patch.object(workflow, "_acquire_retrieval_ffmpeg_lock", return_value=None), \
+        with patch.object(workflow, "_acquire_retrieval_ffmpeg_lock", return_value=None) as acquire, \
              patch.object(workflow, "_run_video_retrieval_job") as run:
-            with self.assertRaisesRegex(RuntimeError, "exclusive ffmpeg/NVR"):
+            with self.assertRaisesRegex(workflow.RetrievalSlotBusy, "exclusive ffmpeg/NVR"):
                 workflow.start_video_retrieval_job(Mock())
         run.assert_not_called()
+        acquire.assert_called_once_with(wait_seconds=0)
+
+    def test_owner_lookup_is_read_only_and_returns_connection_id(self):
+        db = Mock()
+        for owner in [None, 123]:
+            db.execute.return_value.mappings.return_value.first.return_value = {"owner_connection_id": owner}
+            self.assertEqual(workflow._retrieval_ffmpeg_lock_owner(db), owner)
+        self.assertIn("is_used_lock", str(db.execute.call_args.args[0]))
+        db.commit.assert_not_called()
 
 
 if __name__ == "__main__":

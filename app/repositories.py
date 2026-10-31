@@ -2100,6 +2100,52 @@ def claim_trigger_frame_asset_for_retrieval(db: Session, frame_asset_id: int) ->
     return bool(result.rowcount)
 
 
+def defer_retrieval_for_busy_slot(db: Session, *, kind: str, asset_id: int) -> None:
+    # Only refund a claimed frame attempt when no ffmpeg/NVR work has started.
+    # The status predicate makes repeated deferrals idempotent.
+    if kind == "frame":
+        db.execute(text(f"""
+            update {_table('trigger_frame_asset')}
+            set status = 'not_retrieved', retry_count = greatest(retry_count - 1, 0),
+                error = 'Waiting for shared NVR/FFmpeg slot; no capture attempted.', updated_at = now()
+            where id = :asset_id and status = 'retrieving'
+        """), {"asset_id": asset_id})
+    elif kind == "video":
+        db.execute(text(f"""
+            update {_table('video_asset')}
+            set status = 'not_retrieved', updated_at = now()
+            where id = :asset_id and status = 'retrieving'
+        """), {"asset_id": asset_id})
+    else:
+        raise ValueError("Unknown retrieval asset kind.")
+    db.commit()
+
+
+def requeue_interrupted_retrieval(db: Session, *, kind: str, asset_id: int) -> None:
+    if kind == "frame":
+        db.execute(text(f"""
+            update {_table('trigger_frame_asset')}
+            set status = case when retry_count >= :max_attempts then 'issue' else 'not_retrieved' end,
+                error = 'Retrieval interrupted during shutdown; retry if attempts are exhausted.', updated_at = now()
+            where id = :asset_id and status = 'retrieving'
+        """), {"asset_id": asset_id, "max_attempts": MAX_FRAME_RETRIEVAL_ATTEMPTS})
+    elif kind == "video":
+        db.execute(text(f"""
+            update {_table('video_asset')} set status = 'not_retrieved', updated_at = now()
+            where id = :asset_id and status = 'retrieving'
+        """), {"asset_id": asset_id})
+    else:
+        raise ValueError("Unknown retrieval asset kind.")
+    key = "frame_asset_id" if kind == "frame" else "video_asset_id"
+    db.execute(text(f"""
+        update {_table('script_run')}
+        set status = 'failed', finished_at = now(), stderr_log = 'Retrieval interrupted during shutdown.'
+        where status = 'running' and script_name = 'retrieve_video'
+          and cast(json_unquote(json_extract(runner_payload, :asset_path)) as unsigned) = :asset_id
+    """), {"asset_path": f"$.{key}", "asset_id": asset_id})
+    db.commit()
+
+
 def update_trigger_frame_asset_status(
     db: Session,
     frame_asset_id: int,

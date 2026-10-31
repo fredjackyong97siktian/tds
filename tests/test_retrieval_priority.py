@@ -12,6 +12,7 @@ class RetrievalPriorityTests(unittest.TestCase):
         self.db = Mock()
         self.stack.enter_context(patch.object(retrieval, "TransactionalSessionLocal", return_value=self.db))
         self.stack.enter_context(patch.object(retrieval.confidence_media, "finish_pending"))
+        self.lock_owner = self.stack.enter_context(patch.object(retrieval.workflow_service, "_retrieval_ffmpeg_lock_owner", return_value=None))
         self.stack.enter_context(patch.object(retrieval.settings, "retrieval_max_per_location", 1))
         self.paused = self.stack.enter_context(patch.object(retrieval.repositories, "is_worker_paused", return_value=False))
         self.calls = {}
@@ -76,6 +77,50 @@ class RetrievalPriorityTests(unittest.TestCase):
         self.worker._fill_available_slots()
         self.launch.assert_not_called()
         self.db.close.assert_called_once()
+
+    def test_shared_lock_owner_blocks_claims_without_spending_attempts(self):
+        self.lock_owner.return_value = 1234
+        self.worker._fill_available_slots()
+        self.worker._fill_available_slots()
+        self.calls["claim_trigger_frame_asset_for_retrieval"].assert_not_called()
+        self.calls["claim_video_asset_for_retrieval"].assert_not_called()
+        self.launch.assert_not_called()
+        self.assertEqual(self.worker._waiting_lock_owner, 1234)
+        self.lock_owner.return_value = None
+        self.worker._fill_available_slots()
+        self.assertEqual(self.launch.call_args.args[0][-2:], ["frame", "90"])
+        self.assertIsNone(self.worker._waiting_lock_owner)
+
+    def test_deferred_job_is_reaped_without_error_or_killing(self):
+        process = Mock()
+        process.poll.return_value = retrieval.DEFERRED_EXIT_CODE
+        self.worker._running["frame:90"] = retrieval.RunningJob(process, 2, 90, "frame_asset")
+        with self.assertLogs(retrieval.logger, level="INFO") as logs:
+            self.worker._reap_finished_jobs()
+        self.assertEqual(self.worker._running, {})
+        self.assertTrue(all("ERROR" not in message for message in logs.output))
+        process.kill.assert_not_called()
+
+    def test_shutdown_stops_claiming_and_terminates_child_jobs(self):
+        process = Mock()
+        process.poll.return_value = None
+        self.worker._running["frame:90"] = retrieval.RunningJob(process, 2, 90, "frame_asset")
+        self.worker.request_shutdown()
+        self.worker._fill_available_slots()
+        self.launch.assert_not_called()
+        self.worker._shutdown_jobs()
+        process.terminate.assert_called_once()
+        process.wait.assert_called_once()
+        process.kill.assert_not_called()
+        self.assertEqual(self.worker._running, {})
+
+    def test_shutdown_force_kills_unresponsive_child_after_grace(self):
+        process = Mock()
+        process.poll.return_value = None
+        process.wait.side_effect = [retrieval.subprocess.TimeoutExpired("job", 20), 0]
+        self.worker._running["frame:90"] = retrieval.RunningJob(process, 2, 90, "frame_asset")
+        self.worker._shutdown_jobs()
+        process.kill.assert_called_once()
 
 
 if __name__ == "__main__":

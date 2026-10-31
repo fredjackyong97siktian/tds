@@ -106,7 +106,7 @@ class IdentifierCaptureTests(unittest.TestCase):
                     Path(command[-1] % index).write_bytes(b"test-jpeg")
                 return Mock(returncode=0, stderr="")
 
-            self.calls["run"] = stack.enter_context(patch.object(capture.subprocess, "run", side_effect=fake_run))
+            self.calls["run"] = stack.enter_context(patch.object(workflow.retrieval_lease, "run_capture", side_effect=fake_run))
             if section == "kiosk":
                 anchor = datetime(2026, 10, 21, 11)
                 from datetime import timedelta

@@ -1,4 +1,4 @@
-"""Separate unchanged pending checkout retries from unresolved transaction issues."""
+"""Separate unchanged pending/failed checkout retries from unresolved issues."""
 
 from collections import defaultdict
 from decimal import Decimal, InvalidOperation
@@ -45,7 +45,7 @@ def classify(issues, assigned_paid, *, event_time, machine_name):
     for issue in issues:
         cart, stamp = _cart(issue), event_time(issue)
         resolved = None
-        if str(issue.get("status") or "").strip().lower() == "pending" and cart is not None and stamp is not None:
+        if str(issue.get("status") or "").strip().lower() in {"pending", "failed"} and cart is not None and stamp is not None:
             machine = str(machine_name(issue) or "").strip().casefold()
             for paid, paid_cart, paid_at in paid_carts:
                 paid_machine = str(machine_name(paid) or "").strip().casefold()

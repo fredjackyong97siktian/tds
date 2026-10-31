@@ -11,11 +11,22 @@ respective workers.
 from __future__ import annotations
 
 import logging
+import signal
 import sys
 
 from .. import repositories
 from ..db import TransactionalSessionLocal
 from ..services import workflow_service
+
+DEFERRED_EXIT_CODE = 75
+
+
+class RetrievalShutdown(BaseException):
+    pass
+
+
+def _request_shutdown(*_args):
+    raise RetrievalShutdown()
 
 
 def main() -> int:
@@ -32,6 +43,7 @@ def main() -> int:
     kind = sys.argv[1]
     asset_id = int(sys.argv[2])
     db = TransactionalSessionLocal()
+    previous_handler = signal.signal(signal.SIGTERM, _request_shutdown)
     try:
         try:
             if kind == "video":
@@ -78,11 +90,27 @@ def main() -> int:
             workflow_service.start_trigger_frame_asset_retrieval_job(job)
         logger.info("Retrieval job completed for %s_id=%s", kind, asset_id)
         return 0
+    except RetrievalShutdown:
+        db.rollback()
+        repositories.requeue_interrupted_retrieval(db, kind=kind, asset_id=asset_id)
+        logger.info("Retrieval shutdown: %s_id=%s interrupted and released", kind, asset_id)
+        return DEFERRED_EXIT_CODE
+    except workflow_service.retrieval_lease.RetrievalLeaseLost as exc:
+        db.rollback()
+        repositories.requeue_interrupted_retrieval(db, kind=kind, asset_id=asset_id)
+        logger.warning("NVR ownership lost for %s_id=%s; stopped and returned for bounded recovery: %s", kind, asset_id, exc)
+        return DEFERRED_EXIT_CODE
+    except workflow_service.RetrievalSlotBusy as exc:
+        db.rollback()
+        repositories.defer_retrieval_for_busy_slot(db, kind=kind, asset_id=asset_id)
+        logger.info("Deferred %s_id=%s to queue: %s", kind, asset_id, exc)
+        return DEFERRED_EXIT_CODE
     except Exception:
         logger.exception("Retrieval job crashed for %s_id=%s", kind, asset_id)
         return 1
     finally:
         db.close()
+        signal.signal(signal.SIGTERM, previous_handler)
 
 
 if __name__ == "__main__":

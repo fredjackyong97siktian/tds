@@ -46,10 +46,37 @@ class PaymentRetryReconciliationTests(unittest.TestCase):
                 issue = transaction("pending", 7, **changes)
                 self.assertEqual(self.classify([issue], [transaction("paid", 8, "paid")]), ([issue], []))
 
-    def test_failed_attempts_and_pending_after_payment_stay_issues(self):
-        for issue in [transaction("failed", 7, "failed"), transaction("later", 9)]:
+    def test_attempts_after_payment_stay_issues(self):
+        for issue in [transaction("failed-later", 9, "failed"), transaction("pending-later", 9)]:
             with self.subTest(receipt=issue["receipt_number"]):
                 self.assertEqual(self.classify([issue], [transaction("paid", 8, "paid")]), ([issue], []))
+
+    def test_failed_and_pending_then_same_cart_paid_are_all_normal_retries(self):
+        cart = {"total_amount": 1089, "total_items": 2, "details": [
+            {"barcode": "zus", "item_name": "Zus Expresso Hazelnut 240ml", "quantity": 1},
+            {"barcode": "monster", "item_name": "Monster Energy Pipeline Punch 355ml", "quantity": 1}]}
+        issues = [transaction("failed-1", 32, "failed", **cart), transaction("failed-2", 34, "failed", **cart),
+                  transaction("pending", 35, "pending", **cart)]
+        paid = transaction("eventually-paid", 35, "paid", **cart)
+        unresolved, normal = self.classify(issues, [paid])
+        self.assertEqual(unresolved, [])
+        self.assertEqual([row["status"] for row in normal], ["failed", "failed", "pending"])
+        self.assertTrue(all(row["resolved_by_receipt"] == "eventually-paid" for row in normal))
+        self.assertFalse(workflow._has_short_period_transaction_issues(unresolved, 300)[0])
+
+    def test_failed_retries_with_changed_cart_or_amount_or_kiosk_remain_issues(self):
+        paid = transaction("paid", 8, "paid")
+        for changes in ({"total_amount": 208}, {"total_items": 2},
+                        {"details": [{"barcode": "456", "quantity": 1}]},
+                        {"details": [{"barcode": "123", "quantity": 2}]},
+                        {"machine_name": "Edumetro-left-1"}, {"details": []}):
+            with self.subTest(changes=changes):
+                issue = transaction("failed", 7, "failed", **changes)
+                self.assertEqual(self.classify([issue], [paid]), ([issue], []))
+
+    def test_failed_attempt_without_assigned_paid_receipt_remains_issue(self):
+        issue = transaction("failed", 7, "failed")
+        self.assertEqual(self.classify([issue], []), ([issue], []))
 
     def test_no_assigned_payment_cannot_resolve_pending(self):
         issue = transaction("pending", 7)

@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import logging
+import signal
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
-from threading import Lock
+from threading import Event, Lock
 
 from ..config import settings
 from ..db import TransactionalSessionLocal
 from .. import repositories
 from ..services import workflow_service
 from ..services import confidence_media
+from .run_retrieval_job import DEFERRED_EXIT_CODE
 
 
 logger = logging.getLogger("tds.video_retrieval_worker")
@@ -48,6 +50,8 @@ class VideoRetrievalWorker:
         self._stale_seconds = max(60, settings.retrieval_stale_seconds)
         self._running: dict[str, RunningJob] = {}
         self._lock = Lock()
+        self._waiting_lock_owner: int | None = None
+        self._stopping = Event()
 
     def run_forever(self) -> None:
         poll_seconds = max(1, settings.retrieval_poll_seconds)
@@ -58,14 +62,40 @@ class VideoRetrievalWorker:
             settings.retrieval_max_per_location,
             self._stale_seconds,
         )
-        while True:
+        try:
+            while not self._stopping.is_set():
+                try:
+                    self._reap_finished_jobs()
+                    self._kill_stale_jobs()
+                    self._fill_available_slots()
+                except Exception:
+                    logger.exception("Video retrieval worker loop failed")
+                self._stopping.wait(poll_seconds)
+        finally:
+            self._shutdown_jobs()
+
+    def request_shutdown(self, *_args):
+        self._stopping.set()
+
+    def _shutdown_jobs(self):
+        with self._lock:
+            jobs = list(self._running.values())
+        logger.info("Stopping retrieval worker and %s child job(s)", len(jobs))
+        for job in jobs:
+            if job.process.poll() is None:
+                try:
+                    job.process.terminate()
+                except ProcessLookupError:
+                    pass
+        deadline = time.monotonic() + 20
+        for job in jobs:
             try:
-                self._reap_finished_jobs()
-                self._kill_stale_jobs()
-                self._fill_available_slots()
-            except Exception:
-                logger.exception("Video retrieval worker loop failed")
-            time.sleep(poll_seconds)
+                job.process.wait(timeout=max(0.1, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                job.process.kill()
+                job.process.wait(timeout=2)
+        with self._lock:
+            self._running.clear()
 
     def _reap_finished_jobs(self) -> None:
         finished_ids: list[str] = []
@@ -77,6 +107,9 @@ class VideoRetrievalWorker:
                 continue
             if exit_code == 0:
                 logger.info("Retrieval job completed for %s_id=%s location_id=%s", job.asset_kind, job.asset_id, job.location_id)
+            elif exit_code == DEFERRED_EXIT_CODE:
+                logger.info("Retrieval deferred/interrupted; %s_id=%s location_id=%s recovery recorded (see child job log)",
+                            job.asset_kind, job.asset_id, job.location_id)
             else:
                 logger.error(
                     "Retrieval job process exited non-zero for %s_id=%s location_id=%s exit_code=%s",
@@ -113,6 +146,8 @@ class VideoRetrievalWorker:
                 self._running.pop(running_key, None)
 
     def _fill_available_slots(self) -> None:
+        if self._stopping.is_set():
+            return
         db = TransactionalSessionLocal()
         try:
             confidence_media.finish_pending(db)
@@ -141,6 +176,16 @@ class VideoRetrievalWorker:
             available_slots = max(0, self._max_workers - len(running_jobs))
             if available_slots <= 0:
                 return
+
+            owner = workflow_service._retrieval_ffmpeg_lock_owner(db)
+            if owner is not None:
+                if owner != self._waiting_lock_owner:
+                    logger.info("NVR/FFmpeg slot busy (MySQL connection_id=%s); leaving frame/video jobs queued", owner)
+                self._waiting_lock_owner = owner
+                return
+            if self._waiting_lock_owner is not None:
+                logger.info("NVR/FFmpeg slot released; resuming frame-priority retrieval queue")
+                self._waiting_lock_owner = None
 
             running_by_location: dict[int, int] = {}
             for job in running_jobs:
@@ -171,7 +216,7 @@ class VideoRetrievalWorker:
                 limit=max(self._max_workers * 10, 20),
             )
             for candidate in priority_candidates:
-                if available_slots <= 0:
+                if available_slots <= 0 or self._stopping.is_set():
                     break
                 location_id = candidate.get("location_id")
                 if location_id is None:
@@ -188,7 +233,8 @@ class VideoRetrievalWorker:
                     continue
 
                 process = subprocess.Popen(
-                    [sys.executable, "-m", "app.workers.run_retrieval_job", "frame", str(frame_asset_id)]
+                    [sys.executable, "-m", "app.workers.run_retrieval_job", "frame", str(frame_asset_id)],
+                    start_new_session=True,
                 )
                 with self._lock:
                     self._running[running_key] = RunningJob(
@@ -207,7 +253,7 @@ class VideoRetrievalWorker:
                 limit=max(self._max_workers * 10, 20),
             )
             for candidate in video_candidates:
-                if available_slots <= 0:
+                if available_slots <= 0 or self._stopping.is_set():
                     break
                 location_id = candidate.get("location_id")
                 if location_id is None:
@@ -224,7 +270,8 @@ class VideoRetrievalWorker:
                     continue
 
                 process = subprocess.Popen(
-                    [sys.executable, "-m", "app.workers.run_retrieval_job", "video", str(video_asset_id)]
+                    [sys.executable, "-m", "app.workers.run_retrieval_job", "video", str(video_asset_id)],
+                    start_new_session=True,
                 )
                 with self._lock:
                     self._running[running_key] = RunningJob(
@@ -246,6 +293,8 @@ def main() -> None:
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
     worker = VideoRetrievalWorker()
+    signal.signal(signal.SIGTERM, worker.request_shutdown)
+    signal.signal(signal.SIGINT, worker.request_shutdown)
     worker.run_forever()
 
 

@@ -2,6 +2,8 @@ version: "3.9"
 
 services:
   theft-detection-analysis-worker:
+    init: true
+    stop_grace_period: 40s
     build:
       context: .
       dockerfile: Dockerfile
@@ -14,6 +16,8 @@ services:
       - ../session:/app/session
 
   theft-cleaner-worker:
+    init: true
+    stop_grace_period: 40s
     build:
       context: .
       dockerfile: Dockerfile
@@ -26,6 +30,8 @@ services:
       - ../session:/app/session
 
   theft-api:
+    init: true
+    stop_grace_period: 40s
     build:
       context: .
       dockerfile: Dockerfile
@@ -40,6 +46,8 @@ services:
       - ./models:/app/tds/models
 
   theft-retrieval-worker:
+    init: true
+    stop_grace_period: 40s
     build:
       context: .
       dockerfile: Dockerfile
@@ -53,6 +61,8 @@ services:
       - ./models:/app/tds/models
 
   theft-analysis-worker:
+    init: true
+    stop_grace_period: 40s
     build:
       context: .
       dockerfile: Dockerfile
@@ -66,6 +76,8 @@ services:
       - ./models:/app/tds/models
 
   theft-grouping-worker:
+    init: true
+    stop_grace_period: 40s
     build:
       context: .
       dockerfile: Dockerfile
@@ -79,6 +91,8 @@ services:
       - ./models:/app/tds/models
 
   theft-confidence-worker:
+    init: true
+    stop_grace_period: 40s
     build:
       context: .
       dockerfile: Dockerfile
