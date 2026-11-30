@@ -5409,8 +5409,15 @@ def retry_session_issue(db: Session, session_id: int) -> dict[str, Any]:
     }
 
 
+def _session_review_needed_clause() -> str:
+    return """(s.status = 'need_review'
+        and json_unquote(json_extract(s.result_summary, '$.detection_analysis.status')) = 'success'
+        and json_unquote(json_extract(s.result_summary, '$.detection_analysis.decision')) = 'insufficient_evidence')"""
+
+
 def list_sessions(
-    db: Session, limit: int = 50, *, offset: int = 0, session_id: int | None = None, status: str | None = None
+    db: Session, limit: int = 50, *, offset: int = 0, session_id: int | None = None, status: str | None = None,
+    review_needed: bool = False,
 ) -> list[dict[str, Any]]:
     session_table = _table("session")
     trigger_table = _table("trigger_event")
@@ -5424,6 +5431,8 @@ def list_sessions(
         where_clauses.append("s.id = :session_id")
     if status is not None:
         where_clauses.append("s.status = :status")
+    if review_needed:
+        where_clauses.append(_session_review_needed_clause())
     where_sql = f"where {' and '.join(where_clauses)}" if where_clauses else ""
     result = db.execute(
         text(
@@ -5464,11 +5473,14 @@ def list_sessions(
     return rows
 
 
-def count_sessions(db: Session, *, status: str | None = None) -> int:
+def count_sessions(db: Session, *, status: str | None = None, review_needed: bool = False) -> int:
     session_table = _table("session")
-    where_sql = "where status = :status" if status is not None else ""
+    clauses = ["s.status = :status"] if status is not None else []
+    if review_needed:
+        clauses.append(_session_review_needed_clause())
+    where_sql = "where " + " and ".join(clauses) if clauses else ""
     result = db.execute(
-        text(f"select count(*) as total from {session_table} {where_sql}"),
+        text(f"select count(*) as total from {session_table} s {where_sql}"),
         {"status": status},
     )
     row = _fetch_one_dict(result)
