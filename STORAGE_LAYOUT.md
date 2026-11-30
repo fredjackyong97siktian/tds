@@ -150,6 +150,24 @@ GET /api/v1/vector/customer-gallery/{gallery_id}/image
 
 ## Notes
 
+- Completed-session image/video offloading is handled by the separate
+  `theft-session-archive-worker`; see `SESSION_ARCHIVE.md` for verification,
+  on-demand access, rollout, and retention behavior. Do not remove its small
+  local archive receipts when clearing disk space.
+
+- Retrieved source videos under `<video_storage_dir>/tmp_video/locations/` are
+  removed locally after a successful Spaces upload and committed video-asset
+  update. The source upload for remote analysis follows the same rule.
+- Processed-video uploads also remove their uploaded temporary video after
+  the playback reference is saved. Upload/save failures retain the local copy;
+  cleanup permission errors are logged without invalidating the remote asset.
+- This is per-file cleanup, not a recursive directory purge or a backfill of
+  previously uploaded files. Existing leftovers follow the retention cleaner.
+- `<video_storage_dir>/locations/location_<id>/session_<id>/` is not a disposable
+  temporary directory: it can contain registered local videos, logs, gallery
+  state, and ReID evidence. Do not delete the entire session directory just
+  because a video was uploaded.
+
 - the API validates that streamed files stay inside the configured private media root
 - this prevents arbitrary file reads outside the storage directory
 - if you later move to DigitalOcean Spaces private buckets, keep the same rule:

@@ -212,6 +212,7 @@ def list_confidence_results(
     identity_type: Literal["phone", "card"] | None = None,
     customer_value: str | None = None,
     status: Literal["l1", "detected"] | None = None,
+    receipt_number: str | None = None,
     db: Session = Depends(get_transaction_db),
 ) -> list[dict[str, Any]]:
     if (identity_type is None) != (customer_value is None) or (customer_value is not None and not customer_value.strip()):
@@ -223,6 +224,7 @@ def list_confidence_results(
         batch_id=batch_id,
         customer_identity=(identity_type, customer_value.strip()) if identity_type and customer_value else None,
         status=status,
+        receipt_number=receipt_number.strip() if receipt_number else None,
     )
 
 
@@ -232,6 +234,7 @@ def count_confidence_results(
     identity_type: Literal["phone", "card"] | None = None,
     customer_value: str | None = None,
     status: Literal["l1", "detected"] | None = None,
+    receipt_number: str | None = None,
     db: Session = Depends(get_transaction_db),
 ) -> dict[str, int]:
     if (identity_type is None) != (customer_value is None) or (customer_value is not None and not customer_value.strip()):
@@ -240,6 +243,7 @@ def count_confidence_results(
         db, batch_id=batch_id,
         customer_identity=(identity_type, customer_value.strip()) if identity_type and customer_value else None,
         status=status,
+        receipt_number=receipt_number.strip() if receipt_number else None,
     )}
 
 
@@ -248,6 +252,14 @@ def get_confidence_result(confidence_result_id: int, db: Session = Depends(get_t
     result = repositories.get_filter_confidence_result_detail(db, confidence_result_id)
     if result is None:
         raise HTTPException(status_code=404, detail=f"Confidence result {confidence_result_id} was not found.")
+    decisions = ((result.get("factor_payload") or {}).get("transaction_assignment") or {}).get("decisions") or []
+    missing = [decision for decision in decisions if decision.get("receipt_number") and not decision.get("receipt_transaction")]
+    if missing:
+        rows = repositories.list_paid_transactions_by_receipts(db, location_id=result["location_id"],
+            receipts=[str(decision["receipt_number"]) for decision in missing])
+        transactions = {str(row["receipt_number"]): row for row in workflow_service._transaction_summary(rows)}
+        for decision in missing:
+            decision["receipt_transaction"] = transactions.get(str(decision["receipt_number"]))
     return result
 
 

@@ -4194,9 +4194,20 @@ def _confidence_status_clause(db: Session, status: str | None) -> str | None:
     return f"(coalesce(c.need_deep_analysis, 0) = 1 or {detected})" if status == "l1" else detected
 
 
+def _confidence_receipt_clause() -> str:
+    # Search owned receipts, not the unassigned issue candidates shared by
+    # overlapping visit windows. JSON equality treats '%' and '_' literally.
+    return """(
+        json_contains(coalesce(json_extract(c.factor_payload, '$.transactions'), json_array()),
+                      json_object('receipt_number', :receipt_number))
+        or json_contains(coalesce(json_extract(c.factor_payload, '$.normal_payment_retries'), json_array()),
+                         json_object('receipt_number', :receipt_number))
+    )"""
+
+
 def count_filter_confidence_results(
     db: Session, *, batch_id: int | None = None, customer_identity: tuple[str, str] | None = None,
-    status: str | None = None,
+    status: str | None = None, receipt_number: str | None = None,
 ) -> int:
     confidence_table = _table("filter_confidence_result")
     where_clauses: list[str] = []
@@ -4210,6 +4221,9 @@ def count_filter_confidence_results(
     if customer_identity is not None:
         where_clauses.append(_confidence_customer_clause(customer_identity[0]))
         params["customer_value"] = customer_identity[1]
+    if receipt_number and receipt_number.strip():
+        where_clauses.append(_confidence_receipt_clause())
+        params["receipt_number"] = receipt_number.strip()
     where_sql = f"where {' and '.join(where_clauses)}" if where_clauses else ""
     result = db.execute(
         text(
@@ -4234,6 +4248,7 @@ def list_filter_confidence_results(
     confidence_result_id: int | None = None,
     customer_identity: tuple[str, str] | None = None,
     status: str | None = None,
+    receipt_number: str | None = None,
 ) -> list[dict[str, Any]]:
     confidence_table = _table("filter_confidence_result")
     batch_table = _table("filter_grouping_batch")
@@ -4255,6 +4270,9 @@ def list_filter_confidence_results(
     if customer_identity is not None:
         where_clauses.append(_confidence_customer_clause(customer_identity[0]))
         params["customer_value"] = customer_identity[1]
+    if receipt_number and receipt_number.strip():
+        where_clauses.append(_confidence_receipt_clause())
+        params["receipt_number"] = receipt_number.strip()
     where_sql = f"where {' and '.join(where_clauses)}" if where_clauses else ""
     result = db.execute(
         text(
@@ -5707,6 +5725,30 @@ def list_session_customers(db: Session, session_id: int) -> list[dict[str, Any]]
         {"session_id": session_id},
     )
     return _fetch_all_dicts(result)
+
+
+def list_paid_transactions_by_receipts(db: Session, *, location_id: int, receipts: list[str]) -> list[dict[str, Any]]:
+    if not receipts:
+        return []
+    transaction_table = _qualified_paid_table(settings.paid_transaction_table_name)
+    location = _quote_identifier(settings.paid_transaction_location_id_column)
+    receipt = _quote_identifier(settings.paid_transaction_receipt_column)
+    status = _quote_identifier(settings.paid_transaction_status_column)
+    params = {"location_id": location_id, "paid": settings.paid_transaction_status_value}
+    placeholders = []
+    for index, value in enumerate(dict.fromkeys(receipts)):
+        key = f"receipt_{index}"
+        params[key] = value
+        placeholders.append(f":{key}")
+    rows = _fetch_all_dicts(db.execute(text(f"select t.* from {transaction_table} t "
+        f"where t.{location}=:location_id and t.{status}=:paid "
+        f"and t.{receipt} in ({', '.join(placeholders)})"), params))
+    if not rows:
+        return []
+    return _transactions_with_item_details_by_receipt(db, rows,
+        detail_table=_qualified_paid_table(settings.paid_transaction_detail_table_name),
+        detail_transaction_id_column=_quote_identifier(settings.paid_transaction_detail_transaction_id_column),
+        detail_transaction_id_name=settings.paid_transaction_detail_transaction_id_column)
 
 
 def list_paid_transactions_for_assignment(db: Session, *, location_id: int, start_time, end_time) -> list[dict[str, Any]]:

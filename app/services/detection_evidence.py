@@ -157,6 +157,12 @@ class _Materializer:
             roots = (Path(settings.video_storage_dir).resolve(), self.workdir.resolve())
             if not any(source.is_relative_to(root) for root in roots):
                 raise ValueError("Local media is outside permitted storage roots")
+            if not source.exists() and source.is_relative_to(roots[0] / "locations"):
+                from . import session_archive
+                receipt = session_archive.receipt_for(source)
+                if receipt and receipt["size"] > limit:
+                    raise ValueError("Archived media exceeds evidence download limit")
+                source = session_archive.restore(source)
             size = source.stat().st_size
             if not source.is_file() or size <= 0 or size > limit:
                 raise ValueError("Local media size exceeds limit or is empty")

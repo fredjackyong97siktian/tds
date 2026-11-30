@@ -42,24 +42,41 @@ class ConfidenceStatusFilterTests(unittest.TestCase):
         db.execute.return_value.mappings.return_value.first.return_value = {"total": 12}
         with patch.object(repositories, "_column_exists", return_value=True):
             repositories.list_filter_confidence_results(db, limit=10, offset=10, batch_id=4,
-                customer_identity=("phone", "60123"), status="detected")
+                customer_identity=("phone", "60123"), status="detected", receipt_number=" receipt_% ")
             self.assertEqual(repositories.count_filter_confidence_results(db, batch_id=4,
-                customer_identity=("phone", "60123"), status="detected"), 12)
+                customer_identity=("phone", "60123"), status="detected", receipt_number=" receipt_% "), 12)
         listing, counting = db.execute.call_args_list
         for call in (listing, counting):
             sql = str(call.args[0])
             self.assertIn("status_session.status = 'detected'", sql)
             self.assertIn("c.batch_id = :batch_id", sql)
             self.assertEqual(call.args[1]["customer_value"], "60123")
+            self.assertEqual(call.args[1]["receipt_number"], "receipt_%")
+            self.assertIn("$.transactions", sql)
+            self.assertIn("$.normal_payment_retries", sql)
+            self.assertNotIn("$.issue_transactions", sql)
+            self.assertNotIn("receipt_%", sql)
         self.assertLess(str(listing.args[0]).index("status_session.status"), str(listing.args[0]).index("limit :limit"))
 
     def test_routes_forward_status_to_list_and_count(self):
         with patch.object(repositories, "list_filter_confidence_results", return_value=[]) as listing, \
              patch.object(repositories, "count_filter_confidence_results", return_value=3) as counting:
-            filtering.list_confidence_results(status="l1", db=Mock())
-            self.assertEqual(filtering.count_confidence_results(status="detected", db=Mock()), {"total": 3})
+            filtering.list_confidence_results(status="l1", receipt_number=" abc ", db=Mock())
+            self.assertEqual(filtering.count_confidence_results(status="detected", receipt_number=" abc ", db=Mock()), {"total": 3})
         self.assertEqual(listing.call_args.kwargs["status"], "l1")
         self.assertEqual(counting.call_args.kwargs["status"], "detected")
+        self.assertEqual(listing.call_args.kwargs["receipt_number"], "abc")
+        self.assertEqual(counting.call_args.kwargs["receipt_number"], "abc")
+
+    def test_blank_receipt_does_not_filter_results(self):
+        db = Mock()
+        db.execute.return_value.mappings.return_value.all.return_value = []
+        db.execute.return_value.mappings.return_value.first.return_value = {"total": 0}
+        repositories.list_filter_confidence_results(db, receipt_number="   ")
+        repositories.count_filter_confidence_results(db, receipt_number="   ")
+        for call in db.execute.call_args_list:
+            self.assertNotIn("receipt_number", call.args[1])
+            self.assertNotIn("json_object('receipt_number'", str(call.args[0]))
 
 
 class FrameFilterTests(unittest.TestCase):

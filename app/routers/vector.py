@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
 from ..db import get_vector_db
@@ -113,12 +113,19 @@ def clear_location_active_gallery(location_id: int, db: Session = Depends(get_ve
 
 
 @router.get("/customer-gallery/{gallery_id}/image")
-def get_customer_gallery_image(gallery_id: int, db: Session = Depends(get_vector_db)) -> FileResponse:
+def get_customer_gallery_image(gallery_id: int, db: Session = Depends(get_vector_db)):
     row = vector_repositories.get_customer_gallery_record(db, gallery_id)
     metadata = row.get("metadata") or {}
     image_path = metadata.get("image_path") or row.get("image_url")
     if not image_path:
         raise HTTPException(status_code=404, detail="Customer gallery record does not have a private image path.")
+    from ..services import session_archive
+    try:
+        archived = session_archive.archived_url(image_path)
+    except ValueError:
+        archived = None
+    if archived:
+        return RedirectResponse(url=archived, status_code=307, headers={"Cache-Control": "private, no-store"})
     try:
         resolved = resolve_private_path(image_path)
     except ValueError as exc:

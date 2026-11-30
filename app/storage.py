@@ -215,6 +215,14 @@ def resolve_private_path(path_value: str) -> Path:
     allowed_root = settings.video_storage_dir.resolve()
     if allowed_root not in candidate.parents and candidate != allowed_root:
         raise ValueError("Requested file is outside the private media root.")
+    if not candidate.exists():
+        from .services import session_archive
+        # Other storage layouts are not archive-managed.
+        try:
+            session_archive._owned_path(candidate)
+        except ValueError:
+            return candidate
+        candidate = session_archive.restore(candidate)
     return candidate
 
 

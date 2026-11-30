@@ -1,6 +1,20 @@
 version: "3.9"
 
 services:
+  theft-session-archive-worker:
+    init: true
+    stop_grace_period: 40s
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: theft-detection-session-archive-worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    command: python -m app.workers.session_archive_worker
+    volumes:
+      - ../session:/app/session
+
   theft-detection-analysis-worker:
     init: true
     stop_grace_period: 40s

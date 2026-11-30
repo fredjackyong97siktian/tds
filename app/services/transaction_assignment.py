@@ -337,6 +337,7 @@ def assign(db, *, batch_id, location_id, group, start_time, end_time):
                 decision["retry"] = retry
                 _commit_decision(db, location_id=location_id, receipt=receipt,
                     payment_time_utc=workflow._local_naive_to_utc(paid_at), context_hash=context_hash, decision=decision)
+            decision["receipt_transaction"] = workflow._transaction_summary([row])[0]
             decisions.append(decision)
             if decision["status"] == "assigned" and decision.get("entry_trigger_id") == owner and not decision.get("context_changed"):
                 assigned.append({**row, "receipt_attribution": "confirmed_group_ownership"})

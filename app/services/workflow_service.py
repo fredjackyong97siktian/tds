@@ -516,7 +516,13 @@ def resolve_source_video_url(file_path: str | None) -> str | None:
     # this resolves that raw pointer into a viewable URL for the dashboard.
     normalized = str(file_path or "").strip()
     if not normalized.startswith("spaces://"):
-        return None
+        if not normalized:
+            return None
+        from . import session_archive
+        try:
+            return session_archive.archived_url(normalized)
+        except ValueError:
+            return None
     object_key = normalized.removeprefix("spaces://").lstrip("/")
     if not object_key:
         return None
@@ -592,6 +598,9 @@ def _upload_customer_gallery_image_to_spaces(
         return None
 
     candidate_path = Path(image_url)
+    if not candidate_path.exists():
+        from . import session_archive
+        candidate_path = session_archive.restore_if_archived(candidate_path)
     if not candidate_path.exists():
         candidate_path = output_dir / Path(image_url).name
     if not candidate_path.exists() or not candidate_path.is_file():
@@ -742,6 +751,20 @@ def _build_source_video_upload_target(
     }
 
 
+def _remove_uploaded_temp_video(local_path: Path) -> None:
+    # Never remove retained session evidence or follow a symlink out of tmp_video.
+    try:
+        root = (settings.video_storage_dir / "tmp_video").resolve()
+        candidate = local_path.resolve()
+        if root not in candidate.parents or local_path.is_symlink():
+            return
+        local_path.unlink(missing_ok=True)
+        logger.info("Removed uploaded temporary video path=%s", local_path)
+    except OSError:
+        # A cleanup failure must not invalidate the successfully saved remote asset.
+        logger.warning("Could not remove uploaded temporary video path=%s", local_path, exc_info=True)
+
+
 def _ensure_source_video_ready_for_runner(
     db: Session,
     *,
@@ -761,6 +784,14 @@ def _ensure_source_video_ready_for_runner(
         return video_asset_row, source_url
 
     local_path = Path(source_file_path)
+    if not local_path.exists():
+        from . import session_archive
+        try:
+            session_archive._owned_path(local_path)
+        except ValueError:
+            pass
+        else:
+            local_path = session_archive.restore(local_path)
     if not local_path.exists():
         if source_video_url:
             return video_asset_row, source_video_url
@@ -796,6 +827,7 @@ def _ensure_source_video_ready_for_runner(
         },
     )
     refreshed_row = repositories.get_video_asset(db, int(video_asset_row["id"]))
+    _remove_uploaded_temp_video(local_path)
     return refreshed_row, str(refreshed_row.get("video_url") or upload_target["video_url"])
 
 
@@ -12305,10 +12337,16 @@ def _candidate_gallery_image_paths(
 ) -> list[str]:
     image_paths = cross_state.get("persistent_gallery_view_paths", {}).get(gallery_id) or []
     if image_paths:
+        from . import session_archive
+        for path in image_paths:
+            session_archive.restore_if_archived(path)
         return sorted(str(path) for path in image_paths)
     reid_dir = output_dir.parent / "reid_views" / f"ID{gallery_id}"
     if not reid_dir.exists():
         return []
+    from . import session_archive
+    for receipt in reid_dir.glob("*.jpg" + session_archive.RECEIPT_SUFFIX):
+        session_archive.restore_if_archived(str(receipt).removesuffix(session_archive.RECEIPT_SUFFIX))
     return sorted(str(path) for path in reid_dir.glob("*.jpg"))
 
 
@@ -14158,6 +14196,7 @@ def _upload_processed_video_for_asset(
         object_key=upload_result["object_key"],
         video_url=str(upload_result.get("public_url") or target["video_url"]),
     )
+    _remove_uploaded_temp_video(processed_video_path)
 
 
 def _record_followup_failure(
@@ -15161,6 +15200,8 @@ def _run_video_retrieval_job(
             stdout_log=completed.stdout,
             stderr_log=completed.stderr,
         )
+        if status == "success" and source_file_path.startswith("spaces://"):
+            _remove_uploaded_temp_video(target_path)
         if status != "success" and section == "kiosk" and session_id is not None:
             repositories.update_session_fields(
                 db,

@@ -9,6 +9,7 @@ from sqlalchemy import text
 
 from .. import repositories
 from ..config import settings
+from . import session_archive
 
 MAX_FRAME_BYTES = 8 * 1024 * 1024
 FIELDS = {"role", "trigger_id", "video_asset_id", "sample_time", "playback_offset_seconds", "camera_clock"}
@@ -82,7 +83,7 @@ def list_frames(db, session_id, run_id=None):
             raise ValueError("Invalid saved frame index.")
         row = {key: value for key, value in item.items() if key in FIELDS | {"index", "sha256"}}
         row["image_url"] = f"/api/v1/sessions/{session_id}/detection-analysis/frames/{run_id}/{index}"
-        row["available"] = (directory / f"frame_{index:02d}.jpg").is_file()
+        row["available"] = session_archive.available(directory / f"frame_{index:02d}.jpg")
         result["frames"].append(row)
     if any(not frame["available"] for frame in result["frames"]):
         result["message"] = "Some saved images are unavailable or have expired under the media retention policy."
@@ -97,6 +98,8 @@ def image_path(db, session_id, run_id, index):
     if not item or not 1 <= index <= 40:
         raise FileNotFoundError("Saved detection frame was not found.")
     path = _directory(session["location_id"], session_id, matched_id) / f"frame_{index:02d}.jpg"
+    if not path.exists():
+        path = session_archive.restore(path)
     if not path.is_file() or path.is_symlink() or path.stat().st_size > MAX_FRAME_BYTES:
         raise FileNotFoundError("Saved detection frame is unavailable or has expired.")
     if hashlib.sha256(path.read_bytes()).hexdigest() != item.get("sha256"):

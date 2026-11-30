@@ -179,6 +179,13 @@ def get_video_asset_content(video_asset_id: int, db: Session = Depends(get_trans
         return RedirectResponse(url=resolved_url, status_code=307)
 
     if file_path:
+        from ..services import session_archive
+        try:
+            archived = session_archive.archived_url(file_path)
+        except ValueError:
+            archived = None
+        if archived:
+            return RedirectResponse(url=archived, status_code=307, headers={"Cache-Control": "private, no-store"})
         try:
             resolved = resolve_private_path(file_path)
         except ValueError as exc:
