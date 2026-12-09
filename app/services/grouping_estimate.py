@@ -42,6 +42,24 @@ def _timing(db: Any, stage: str) -> dict[str, Any]:
 
 
 def estimate_inputs(db: Any, batches: list[list[dict[str, Any]]], *, start_stage: str = "adjacent", force_direct: bool = False) -> dict[str, Any]:
+    from . import grouping_matching_settings, grouping_sliding, grouping_comparisons
+    matching = grouping_matching_settings.load(db)
+    if matching.architecture == "sliding":
+        framed = [[row for row in rows if row.get("frames") and grouping_comparisons.stamp(row)] for rows in batches]
+        checks = sum(len(workflow._plan_grouping_adjacent_checks(rows)) for rows in framed) if start_stage == "adjacent" else 0
+        adjacent_requests = sum(len(list(grouping_comparisons.pack([
+            {"kind": "adjacent", "ids": [c["entry_id"], *[int(row["trigger_id"]) for row in c["candidates"]]]}
+            for c in workflow._plan_grouping_adjacent_checks(rows)], {int(r["trigger_id"]): r for r in rows}, matching)))
+            for rows in framed) if start_stage == "adjacent" else 0
+        windows = sum(len(list(grouping_sliding.sliding_windows(rows, matching))) for rows in framed) if start_stage != "expand" else 0
+        requests = adjacent_requests + windows
+        return {"architecture": grouping_sliding.VERSION, "batch_count": len(framed),
+            "trigger_count": sum(map(len, framed)), "image_count": sum(len(r["frames"]) for rows in framed for r in rows),
+            "adjacent_checks": checks, "adjacent_requests_estimate": adjacent_requests,
+            "direct_chunks_estimate": windows, "direct_enabled": start_stage != "expand", "sliding_batches_estimate": windows,
+            "estimated_seconds_min": requests * 30, "estimated_seconds_max": requests * 120,
+            "timing_basis": "rough_fallback", "adjacent_sample_runs": 0, "direct_sample_runs": 0,
+            "note": "Jev shared-state Adjacent and Sliding estimate before matches/cache hits. Coverage, shared-event conflict checks, Expand, context splitting and queue waiting are additional; this is not a maximum. No live benchmark has been measured."}
     framed_batches = [[item for item in batch if item.get("frames")] for batch in batches]
     checks = sum(len(workflow._plan_grouping_adjacent_checks(batch)) for batch in framed_batches) if start_stage == "adjacent" else 0
     direct_enabled = start_stage != "expand" and (force_direct or workflow.settings.grouping_direct_enabled)
@@ -70,7 +88,10 @@ def estimate_inputs(db: Any, batches: list[list[dict[str, Any]]], *, start_stage
 def preview_grouping(db: Any, *, mode: str, batch_id: int | None = None,
                      location_id: int | None = None, start_time: str | None = None,
                      end_time: str | None = None, start_stage: str = "adjacent") -> dict[str, Any]:
-    from . import grouping_rerun
+    from . import grouping_rerun, grouping_matching_settings
+    architecture = grouping_matching_settings.load(db).architecture
+    if architecture == "sliding" and start_stage == "direct":
+        start_stage = "sliding"
 
     grouping_rerun.validate_stage(start_stage)
     if mode == "retry":
@@ -99,11 +120,11 @@ def preview_grouping(db: Any, *, mode: str, batch_id: int | None = None,
                 frames = workflow._first_trigger_frame_payload(workflow._frame_urls_from_trigger_frame_asset(row))
                 if frames:
                     by_id[int(row["trigger_id"])] = {**row, "frames": frames}
-        available = grouping_rerun.options(db, batch)
+        available = grouping_rerun.options(db, batch, architecture=architecture)
         selected = next(option for option in available if option["stage"] == start_stage)
         if not selected["enabled"]:
             raise ValueError(selected["reason"])
-        plan = grouping_rerun.prepare(db, batch, start_stage)
+        plan = grouping_rerun.prepare(db, batch, start_stage, architecture=architecture)
         seed = plan["rerun_seed"]
         if seed:
             remaining = set(seed["remaining_trigger_ids"]) - set(seed.get("issues") or [])

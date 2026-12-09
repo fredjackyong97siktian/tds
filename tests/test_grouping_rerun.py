@@ -6,10 +6,14 @@ from unittest.mock import Mock, patch
 
 from app.services import grouping_rerun as rerun, grouping_expand, grouping_estimate
 from app.services import workflow_service as workflow
+from app.services import grouping_matching_settings
 
 
 class GroupingRerunTests(unittest.TestCase):
     def setUp(self):
+        patcher = patch.object(grouping_matching_settings, "load", return_value=grouping_matching_settings.MatchingSettings(architecture="legacy"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.group = {"group_id": 1, "entry": [1], "exit": [2], "source": "jev_grouping_adjacent"}
         self.checkpoint = {"version": 1, "input_trigger_ids": [1, 2, 3], "groups": [self.group],
                            "remaining_trigger_ids": [3], "adjacent_script_run_id": 5}

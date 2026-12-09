@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 from app.services import grouping_estimate as estimate
 from app.services import grouping_rerun
 from app.services import workflow_service as workflow
+from app.services import grouping_matching_settings
 
 
 def trigger(number, minutes=0, identity=False, frame_count=5):
@@ -18,6 +19,12 @@ def trigger(number, minutes=0, identity=False, frame_count=5):
 
 
 class GroupingEstimateTests(unittest.TestCase):
+    def setUp(self):
+        # These fixtures cover the retained legacy estimator, not Sliding.
+        patcher = patch.object(grouping_matching_settings, "load", return_value=grouping_matching_settings.MatchingSettings(architecture="legacy"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_adjacent_uses_actual_candidate_rules_and_limit(self):
         items = [trigger(1, identity=True), trigger(2, 1, identity=True), trigger(3, 2),
                  trigger(4, 3), trigger(5, 4), trigger(6, 31)]

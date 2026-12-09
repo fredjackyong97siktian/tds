@@ -12,6 +12,22 @@ from ..services import workflow_service
 
 router = APIRouter(prefix="/api/v1/settings", tags=["settings"])
 
+from ..services.grouping_matching_settings import MatchingSettings
+
+
+@router.get("/grouping-matching")
+def get_grouping_matching(db: Session = Depends(get_transaction_db)) -> dict:
+    from ..services import grouping_matching_settings
+    return grouping_matching_settings.load(db).model_dump()
+
+
+@router.put("/grouping-matching")
+def update_grouping_matching(payload: MatchingSettings, db: Session = Depends(get_transaction_db)) -> dict:
+    import json
+    from ..services import grouping_matching_settings
+    repositories.set_app_setting(db, grouping_matching_settings.SETTING_KEY, json.dumps(payload.model_dump()))
+    return {"ok": True, **payload.model_dump()}
+
 
 class FramesPerTriggerRequest(BaseModel):
     frames_per_trigger: int

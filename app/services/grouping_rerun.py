@@ -18,8 +18,8 @@ def object_payload(value):
 
 
 def validate_stage(stage):
-    if stage not in STAGES:
-        raise ValueError("Choose Adjacent, Direct, or Expand as the rerun starting stage.")
+    if stage not in (*STAGES, "sliding"):
+        raise ValueError("Choose Adjacent, Sliding, or Expand as the rerun starting stage (Direct is legacy only).")
     return stage
 
 
@@ -39,9 +39,23 @@ def validate_checkpoint(checkpoint, trigger_ids):
     return copy.deepcopy(checkpoint)
 
 
-def prepare(db, batch, start_stage):
+def prepare(db, batch, start_stage, *, architecture=None):
     validate_stage(start_stage)
+    if architecture == "legacy" and start_stage == "sliding":
+        raise ValueError("Sliding is not enabled in the legacy architecture. Choose Direct or switch architecture.")
     payload = object_payload(batch.get("result_payload"))
+    if architecture == "sliding" or (architecture is None and payload.get("architecture") == "jev-sliding-v1") or start_stage == "sliding":
+        stages = ("adjacent", "sliding", "expand")
+        start_stage = "sliding" if start_stage == "direct" else start_stage
+        trigger_ids = sorted({int(row["trigger_id"]) for row in repositories.list_grouping_items(db, int(batch["id"]))})
+        checkpoints = copy.deepcopy(payload.get("stage_checkpoints") or {})
+        previous = {"sliding": "adjacent", "expand": "sliding"}.get(start_stage)
+        seed = validate_checkpoint(checkpoints.get(previous), trigger_ids) if previous else None
+        if seed and seed.get("architecture") != "jev-sliding-v1":
+            raise ValueError("Earlier results use legacy grouping. Rerun from Adjacent to use Sliding.")
+        return {"architecture": "jev-sliding-v1", "resume_allowed": False, "rerun_start_stage": start_stage,
+                "rerun_seed": seed, "stage_checkpoints": {key: value for key, value in checkpoints.items()
+                    if key in stages and stages.index(key) < stages.index(start_stage)}}
     checkpoints = copy.deepcopy(payload.get("stage_checkpoints") or {})
     trigger_ids = sorted({int(row["trigger_id"]) for row in repositories.list_grouping_items(db, int(batch["id"]))})
     if start_stage == "direct" and "adjacent" not in checkpoints:
@@ -70,14 +84,15 @@ def prepare(db, batch, start_stage):
             "rerun_seed": seed, "stage_checkpoints": preserved}
 
 
-def options(db, batch):
+def options(db, batch, *, architecture=None):
     result = []
-    for stage in STAGES:
+    stages = ("adjacent", "sliding", "expand") if architecture == "sliding" else STAGES
+    for stage in stages:
         try:
-            prepare(db, batch, stage)
+            prepare(db, batch, stage, architecture=architecture)
             reason = None
         except ValueError as exc:
             reason = str(exc)
         result.append({"stage": stage, "enabled": reason is None, "reason": reason,
-                       "stages": list(STAGES[STAGES.index(stage):])})
+                       "stages": list(stages[stages.index(stage):])})
     return result

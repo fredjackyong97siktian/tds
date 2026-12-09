@@ -13,6 +13,17 @@ from . import jev_matching as jev
 # calibrated on the store's CCTV; preserve the complete distributions for review.
 MIN_CHOICE_CONFIDENCE = None
 
+ADJACENT_INSTRUCTIONS = (
+    "Compare this one confirmed entry customer against their nearby exit candidates. Use each sequence in frame order. "
+    "Identify the entry customer from entry images alone, comparing visible clothing, build, hair, footwear and carried items. "
+    "Carried items may change after shopping. Never use timing alone to establish identity or invent hidden details. "
+    "A candidate can show multiple people: compare the entry customer against EACH visible person, including background people. "
+    "A candidate matches if any visible person is the same physical customer and the sequence shows that customer leaving. "
+    "There may be two matching exit triggers; choose both when both show that customer's exit, not merely because both have people. "
+    "If the customer's direction is visibly entering again, that is not a matching exit. Use doorway movement across the frames. "
+    "Choose none rather than guessing. Which option describes the matched exit candidate(s)?"
+)
+
 
 def encode_sequences(triggers: list[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
     frames_by_trigger = []
@@ -74,16 +85,7 @@ def adjacent_request(entry: Mapping[str, Any], candidates: list[Mapping[str, Any
     if len(candidates) == 2:
         options["both"] = "BOTH candidate sequences contain this same customer exiting: duplicate/overlapping exit triggers or repeated views of this exit."
     options["none"] = "Neither candidate clearly shows this entry customer exiting, or evidence is insufficient to identify a match."
-    prompt = (
-        "Compare this one confirmed entry customer against their nearby exit candidates. Use each sequence in frame order. "
-        "Identify the entry customer from entry images alone, comparing visible clothing, build, hair, footwear and carried items. "
-        "Carried items may change after shopping. Never use timing alone to establish identity or invent hidden details. "
-        "A candidate can show multiple people: compare the entry customer against EACH visible person, including background people. "
-        "A candidate matches if any visible person is the same physical customer and the sequence shows that customer leaving. "
-        "There may be two matching exit triggers; choose both when both show that customer's exit, not merely because both have people. "
-        "If the customer's direction is visibly entering again, that is not a matching exit. Use doorway movement across the frames. "
-        "Choose none rather than guessing. Which option describes the matched exit candidate(s)?"
-    )
+    prompt = ADJACENT_INSTRUCTIONS
     return {"model": jev.MODEL, "state": {"entry": sequences[0], "candidates": sequences[1:]},
             "questions": {"matched_exits": {"type": "choice", "instructions": prompt, "criteria": options}}}, urls
 
@@ -180,7 +182,8 @@ def carry_result(response: Mapping[str, Any], *, reason_options: set[str] | None
             "source": "openrouter_jev_carry", "jev_decision": status, "jev_reason": reason}
 
 
-def logged_call(db: Any, script_run_id: int, body: dict[str, Any], urls: list[str], *, description: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def logged_call(db: Any, script_run_id: int, body: dict[str, Any], urls: list[str], *, description: str,
+                max_attempts: int | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     # Late import avoids a workflow -> adapter -> workflow import cycle.
     from . import workflow_service as workflow
     import json
@@ -195,6 +198,7 @@ def logged_call(db: Any, script_run_id: int, body: dict[str, Any], urls: list[st
     response, meta = workflow._call_vision_with_retry(
         dispatch, description=description, prompt=json.dumps(body["questions"]), image_urls=urls,
         db=db, script_run_id=script_run_id,
+        **({"max_attempts": max_attempts} if max_attempts is not None else {}),
     )
     # Keep DB writes on the caller thread, and charge before typed validation.
     workflow._record_openrouter_cost(db, script_run_id, meta)

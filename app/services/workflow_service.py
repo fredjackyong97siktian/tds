@@ -7556,6 +7556,7 @@ def _call_vision_with_retry(
     image_urls: list[str],
     db: Session | None = None,
     script_run_id: int | None = None,
+    max_attempts: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Wraps a provider dispatch call with the hard wall-clock deadline (see
     _run_with_hard_deadline) and a transient-error retry (a dropped/truncated
@@ -7607,7 +7608,8 @@ def _call_vision_with_retry(
 
     attempt_log: list[dict[str, Any]] = []
     last_exc: Exception | None = None
-    for attempt in range(1, _VISION_CALL_TRANSIENT_RETRY_ATTEMPTS + 1):
+    attempts_limit = max_attempts or _VISION_CALL_TRANSIENT_RETRY_ATTEMPTS
+    for attempt in range(1, attempts_limit + 1):
         started = time.monotonic()
         started_at = datetime.now(UTC)
         # Persisted immediately, before the actual network call - without this,
@@ -7618,7 +7620,7 @@ def _call_vision_with_retry(
         placeholder_index = _persist(
             {
                 "attempt": attempt,
-                "max_attempts": _VISION_CALL_TRANSIENT_RETRY_ATTEMPTS,
+                "max_attempts": attempts_limit,
                 "started_at": started_at.isoformat(),
                 "outcome": "in_progress",
                 "request": request_detail,
@@ -7659,7 +7661,7 @@ def _call_vision_with_retry(
             )
             entry = {
                 "attempt": attempt,
-                "max_attempts": _VISION_CALL_TRANSIENT_RETRY_ATTEMPTS,
+                "max_attempts": attempts_limit,
                 "started_at": started_at.isoformat(),
                 "finished_at": datetime.now(UTC).isoformat(),
                 "duration_seconds": duration,
@@ -7674,7 +7676,7 @@ def _call_vision_with_retry(
             attempt_log.append(entry)
             _replace(placeholder_index, entry)
             last_exc = exc
-            if not is_transient or attempt >= _VISION_CALL_TRANSIENT_RETRY_ATTEMPTS:
+            if not is_transient or attempt >= attempts_limit:
                 break
             logger.warning(
                 "%s hit a transient error, retrying attempt=%s/%s error=%s",
@@ -7687,7 +7689,7 @@ def _call_vision_with_retry(
             continue
         entry = {
             "attempt": attempt,
-            "max_attempts": _VISION_CALL_TRANSIENT_RETRY_ATTEMPTS,
+            "max_attempts": attempts_limit,
             "started_at": started_at.isoformat(),
             "finished_at": datetime.now(UTC).isoformat(),
             "duration_seconds": round(time.monotonic() - started, 1),
@@ -8048,6 +8050,9 @@ def _mark_open_entry_or_unknown(
 
 
 def _run_gemini_grouping_for_batch(db: Session, *, batch_id: int) -> tuple[dict[str, Any], dict[str, Any], int]:
+    from . import grouping_matching_settings, grouping_sliding
+    if grouping_matching_settings.load(db).architecture == "sliding":
+        return grouping_sliding.run(db, batch_id=batch_id)
     from . import grouping_rerun
 
     batch = repositories.get_grouping_batch(db, batch_id)
@@ -9049,6 +9054,7 @@ def start_grouping_analysis_job(job: GroupingAnalysisQueued) -> ScriptExecutionR
         # Stage 1 adjacent checking has already run and created its own script_run -
         # see _run_gemini_grouping_for_batch.
         grouping_summary, gemini_meta, script_run_id = _run_gemini_grouping_for_batch(db, batch_id=job.batch_id)
+        redesigned = grouping_summary.get("architecture") == "jev-sliding-v1"
         _persist_grouping_items_from_summary(db, batch_id=job.batch_id, grouping_summary=grouping_summary)
         processed_count = repositories.mark_grouping_batch_frame_assets_processed(db, job.batch_id)
         logger.info("Marked grouping frame assets processed batch_id=%s count=%s", job.batch_id, processed_count)
@@ -9080,9 +9086,9 @@ def start_grouping_analysis_job(job: GroupingAnalysisQueued) -> ScriptExecutionR
                 "window_end": job.window_end.isoformat(),
                 "manifest_object_key": job.manifest_object_key,
                 "manifest_url": job.manifest_url,
-                "provider": _current_grouping_provider_tag(db),
-                "model": _current_grouping_model_name(db, settings.grouping_gemini_model),
-                "mode": _grouping_model_name_label(db),
+                "provider": gemini_meta.get("provider") if redesigned else _current_grouping_provider_tag(db),
+                "model": gemini_meta.get("model") if redesigned else _current_grouping_model_name(db, settings.grouping_gemini_model),
+                "mode": "jev-sliding-v1" if redesigned else _grouping_model_name_label(db),
             },
         )
         repositories.finish_script_run(
@@ -9110,7 +9116,7 @@ def start_grouping_analysis_job(job: GroupingAnalysisQueued) -> ScriptExecutionR
             script_run_id=script_run_id,
             runner_job_id=None,
             script_name="grouping",
-            model_name=_grouping_model_name_label(db),
+            model_name=("openrouter-" + str(gemini_meta["model"]).removeprefix("typesafe/") + "_grouping_summary") if redesigned else _grouping_model_name_label(db),
             status="success",
             command=["tds_api_gemini", "grouping"],
             stdout=json.dumps(grouping_summary, default=str),
@@ -9246,11 +9252,11 @@ def retry_grouping_batch_now(db: Session, *, batch_id: int, start_stage: str = "
 
 
 def _retry_grouping_batch_now_locked(db: Session, *, batch_id: int, start_stage: str = "adjacent") -> dict[str, Any]:
-    from . import grouping_rerun
+    from . import grouping_rerun, grouping_matching_settings
 
     grouping_rerun.validate_stage(start_stage)
     batch = repositories.get_grouping_batch(db, batch_id)
-    rerun_payload = grouping_rerun.prepare(db, batch, start_stage)
+    rerun_payload = grouping_rerun.prepare(db, batch, start_stage, architecture=grouping_matching_settings.load(db).architecture)
     status = str(batch.get("status") or "").strip().lower()
     # A stage's own script_run row (adjacent/direct/repair) can be left stuck
     # at 'running' forever if its dispatch subprocess was force-killed rather

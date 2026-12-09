@@ -56,11 +56,11 @@ class GroupingPreviewPayload(BaseModel):
     location_id: int | None = None
     start_time: str | None = None
     end_time: str | None = None
-    start_stage: Literal["adjacent", "direct", "expand"] = "adjacent"
+    start_stage: Literal["adjacent", "sliding", "direct", "expand"] = "adjacent"
 
 
 class GroupingRetryPayload(BaseModel):
-    start_stage: Literal["adjacent", "direct", "expand"] = "adjacent"
+    start_stage: Literal["adjacent", "sliding", "direct", "expand"] = "adjacent"
 
 
 class SelfGroupingGroupPayload(BaseModel):
