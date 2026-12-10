@@ -48,11 +48,13 @@ always uses chronological entry-before-exit order. Pair durations and period end
 remain hard limits. Overlapping reference neighbourhoods share request images and
 questions; no first-candidate or final-candidate forced match is performed.
 
-The old Direct 0.80 probability safeguard is retained as `pair_min_probability`
-for new Sliding/Expand matches and shared-event verification. This is the selected
-Choice option's probability, not Choice confidence. Partial matches must identify
-an actual earlier entry and later exit of the same person, not mere similarity.
-It is a provisional, configurable threshold, not a measured accuracy guarantee.
+Slide accepts Jev's selected `match` or `partial_match` without a probability or
+confidence cutoff, including its shared-event decisions. `no_match`, `uncertain`,
+and shared-event conflicts remain unresolved. Recorded probabilities are retained.
+Expand retains the configurable `pair_min_probability` safeguard (default 0.80)
+for matches and shared-event verification. This is the selected Choice option's
+probability, not Choice confidence. Partial matches must identify an actual
+earlier entry and later exit of the same person, not mere similarity.
 
 ## Shared Events And Coverage
 
@@ -63,19 +65,18 @@ added. A same-visit answer can append another exit only to the same single entry
 it does not merge chains. If context will not fit the request limits, the new
 claim remains unresolved. Existing accepted groups are not silently overwritten.
 
-A separate typed customer-count question preserves the customer-count input used
-by Confidence Analysis. It counts only the matched visit, excluding other people
-at shared triggers. A count that cannot be established is stored as unknown/zero,
-not fabricated as one. These extra questions and their costs are included in stage
-metrics but not in the matching-attempt denominator.
+Auxiliary coverage and customer-count API questions are disabled. Matching still
+runs, including shared-event conflict verification, but no separate questions ask
+whether a trigger is fully covered or count the party. New customer counts remain
+unknown/zero, not a guessed one. Previously recorded counts are not erased.
 
-Coverage is separately evaluated against established groups. Possible stored
-states are unresolved, partially_grouped, fully_grouped, coverage_unknown. Merely
-having group membership never implies complete coverage. A conservative unknown
-keeps that trigger eligible for later stages of the same run. Coverage changes
-the comparison context/cache key. Coverage cannot count or name arbitrary actors;
-ambiguous shared events remain unresolved. Exact duplicate trigger-pair groups
-are not emitted, even if a sequence contains several people.
+Coverage is now derived locally: a trigger without membership is unresolved;
+one with membership is coverage_unknown. It is never declared fully covered just
+because it has a group. This conservative unknown keeps it eligible for later
+stages of the same run without an extra API check. Reruns recompute this local
+state even when an old checkpoint stored fully_grouped. Ambiguous shared events
+remain unresolved. Exact duplicate trigger-pair groups are not emitted, even if
+a sequence contains several people.
 
 Existing cross-period carry-forward selection remains unchanged: unused/open
 triggers within its configured buffer are reused. The new coverage metadata is

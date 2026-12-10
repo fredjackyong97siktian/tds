@@ -64,11 +64,12 @@ def group_context(groups):
 def accept_pairs(engine, proposals, groups, run_id, stage, notes):
     """Never union connected components; shared events need their own visual check."""
     threshold = engine.settings.pair_min_probability
+    enforce_probability = stage != "sliding"
     for job, answer in proposals:
         if job["kind"] != "pair" or answer.get("choice") not in {"match", "partial_match"}:
             continue
         score = answer["probabilities"][answer["choice"]]
-        if score < threshold:
+        if enforce_probability and score < threshold:
             notes.append(f"{stage}: pair {job['ids']} left unresolved below verification probability {threshold}.")
             continue
         a, b = job["ids"]
@@ -86,7 +87,7 @@ def accept_pairs(engine, proposals, groups, run_id, stage, notes):
             except ValueError:
                 relation = {}
             choice = relation.get("choice")
-            if choice not in {"distinct_visit", "same_visit"} or relation.get("probabilities", {}).get(choice, 0) < threshold:
+            if choice not in {"distinct_visit", "same_visit"} or (enforce_probability and relation.get("probabilities", {}).get(choice, 0) < threshold):
                 notes.append(f"{stage}: shared pair {[a, b]} held unresolved; separate customer events were not established.")
                 continue
             if choice == "same_visit":
@@ -105,29 +106,10 @@ def accept_pairs(engine, proposals, groups, run_id, stage, notes):
 
 
 def coverage_for(engine, groups, run_id, stage):
+    # Coverage/count inference is disabled. Membership alone never proves that
+    # every visible customer event has been resolved.
     used = {i for group in groups for i in group["entry"] + group["exit"]}
-    coverage = {i: "coverage_unknown" if i in used else "unresolved" for i in engine.rows}
-    jobs = []
-    for i in sorted(used):
-        related = [g for g in groups if i in g["entry"] + g["exit"]]
-        ids = [i, *sorted({v for g in related for v in g["entry"] + g["exit"]} - {i})]
-        if comparison.fits([engine.rows[v] for v in ids], engine.settings, sliding=stage == "sliding"):
-            jobs.append({"kind": "coverage", "ids": ids, "context": group_context(related)})
-    for group in groups:
-        ids = group["entry"] + group["exit"]
-        if comparison.fits([engine.rows[i] for i in ids], engine.settings, sliding=stage == "sliding"):
-            jobs.append({"kind": "customer_count", "ids": ids, "context": group_context([group]), "group_id": group["group_id"]})
-    for job, answer in engine.evaluate(jobs, run_id, stage):
-        choice = answer.get("choice")
-        if job["kind"] == "customer_count":
-            group = next(group for group in groups if group["group_id"] == job["group_id"])
-            known = choice in {str(i) for i in range(1, 9)} | {"nine_plus"} and answer.get("probabilities", {}).get(choice, 0) >= engine.settings.pair_min_probability
-            group["total_customer"] = (9 if choice == "nine_plus" else int(choice)) if known else 0
-            group["customer_count_status"] = "lower_bound" if known and choice == "nine_plus" else "verified" if known else "unknown"
-            continue
-        if choice in {"fully_grouped", "partially_grouped"} and answer.get("probabilities", {}).get(choice, 0) >= engine.settings.pair_min_probability:
-            coverage[job["ids"][0]] = choice
-    return coverage
+    return {i: "coverage_unknown" if i in used else "unresolved" for i in engine.rows}
 
 
 def run(db, *, batch_id):
@@ -191,7 +173,7 @@ def run(db, *, batch_id):
         if any(i not in engine.rows for group in seed["groups"] for i in group["entry"] + group["exit"]):
             raise ValueError("Retained groups no longer have usable frames. Rerun from Adjacent first.")
         groups = seed["groups"]
-        coverage.update({int(i): value for i, value in seed.get("coverage", {}).items()})
+        coverage = coverage_for(engine, groups, None, start_stage)
         checkpoints = payload.get("stage_checkpoints") or {}
     model_label = "openrouter-" + settings.model.removeprefix("typesafe/")
     summary_run = workflow._create_gemini_script_run(db, session_id=None, trigger_id=None,
@@ -273,6 +255,7 @@ def run(db, *, batch_id):
         "excluded_non_customer_trigger_ids": sorted(excluded), "coverage": coverage, "notes": notes,
         "stage_checkpoints": checkpoints, "rerun_start_stage": start_stage,
         "diagnostics": {"architecture": VERSION, "model": settings.model, "settings": settings.model_dump(),
+            "coverage_api_enabled": False, "customer_count_api_enabled": False,
             "stages": stage_stats, "totals": engine.metrics, "trigger_count": len(rows),
             "total_processing_duration_seconds": round(time.monotonic() - run_started, 3),
             "coverage_counts": {kind: list(coverage.values()).count(kind) for kind in ("unresolved", "partially_grouped", "fully_grouped", "coverage_unknown")}}}

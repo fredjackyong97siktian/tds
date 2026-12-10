@@ -166,6 +166,8 @@ class Comparisons:
         return "grouping_cmp_" + hashlib.sha256(json.dumps(material, sort_keys=True, default=str).encode()).hexdigest()
 
     def evaluate(self, jobs, run_id, stage):
+        if any(job["kind"] in {"coverage", "customer_count"} for job in jobs):
+            raise ValueError("Coverage and customer-count API questions are disabled.")
         results, seen = [], set()
         # Prepare/download only one bounded batch at a time, not the whole period.
         for planned in pack(jobs, self.rows, self.settings, sliding=stage == "sliding"):

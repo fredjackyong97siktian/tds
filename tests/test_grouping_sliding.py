@@ -199,6 +199,12 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(self.engine.metrics["cost_usd"], .002)
         self.assertEqual(self.saved, {})
 
+    def test_disabled_auxiliary_questions_are_blocked_before_download_or_api(self):
+        for kind in ("coverage", "customer_count"):
+            with self.assertRaisesRegex(ValueError, "disabled"):
+                self.engine.evaluate([{"kind": kind, "ids": [1], "context": {}}], 9, "adjacent")
+        self.call.assert_not_called()
+
 
 class ResolutionTests(unittest.TestCase):
     def test_shared_trigger_chain_does_not_merge_distinct_visits(self):
@@ -224,10 +230,34 @@ class ResolutionTests(unittest.TestCase):
         pipeline.accept_pairs(engine, [({"kind": "pair", "ids": [1, 3]}, answer("match", compare.PAIR_CRITERIA))], groups, 9, "expand", [])
         self.assertEqual(groups[0]["exit"], [2, 3])
 
-    def test_low_probability_pair_preserves_direct_verification_safeguard(self):
+    def test_slide_accepts_selected_match_regardless_of_probability(self):
+        for choice in ("match", "partial_match"):
+            with self.subTest(choice=choice):
+                engine = Mock(rows={i: trigger(i) for i in (1, 2)}, settings=MatchingSettings())
+                groups, notes = [], []
+                pipeline.accept_pairs(engine, [({"kind": "pair", "ids": [1, 2]}, answer(choice, compare.PAIR_CRITERIA, .4))], groups, 9, "sliding", notes)
+                self.assertEqual([(g["entry"], g["exit"]) for g in groups], [([1], [2])])
+                self.assertEqual(groups[0]["score"], .4)
+                self.assertEqual(notes, [])
+
+    def test_slide_honors_low_probability_shared_event_choice(self):
+        engine = Mock(rows={i: trigger(i) for i in (1, 2, 3)}, settings=MatchingSettings())
+        engine.evaluate.return_value = [({}, answer("distinct_visit", {"distinct_visit", "same_visit", "conflict", "uncertain"}, .4))]
+        groups = [{"group_id": 1, "entry": [1], "exit": [3]}]
+        pipeline.accept_pairs(engine, [({"kind": "pair", "ids": [2, 3]}, answer("partial_match", compare.PAIR_CRITERIA, .4))], groups, 9, "sliding", [])
+        self.assertEqual(len(groups), 2)
+
+    def test_slide_does_not_accept_negative_or_uncertain_choices(self):
+        for choice in ("no_match", "uncertain"):
+            engine = Mock(settings=MatchingSettings())
+            groups = []
+            pipeline.accept_pairs(engine, [({"kind": "pair", "ids": [1, 2]}, answer(choice, compare.PAIR_CRITERIA))], groups, 9, "sliding", [])
+            self.assertEqual(groups, [])
+
+    def test_expand_preserves_probability_safeguard(self):
         engine = Mock(settings=MatchingSettings())
         groups = []
-        pipeline.accept_pairs(engine, [({"kind": "pair", "ids": [1, 2]}, answer("match", compare.PAIR_CRITERIA, .7))], groups, 9, "sliding", [])
+        pipeline.accept_pairs(engine, [({"kind": "pair", "ids": [1, 2]}, answer("match", compare.PAIR_CRITERIA, .7))], groups, 9, "expand", [])
         self.assertEqual(groups, [])
 
 
@@ -278,15 +308,27 @@ class PipelineTests(unittest.TestCase):
         result, _ = self.run_pipeline([trigger(1), trigger(2)], result_for=lambda q: "fully_grouped" if "fully_grouped" in q["criteria"] else "match")
         self.assertEqual([(g["entry"], g["exit"]) for g in result["groups"]], [([1], [2])])
         self.assertFalse(result["groups"][0]["entry_has_identity"])
-        self.assertEqual(result["coverage"], {1: "fully_grouped", 2: "fully_grouped"})
+        self.assertEqual(result["coverage"], {1: "coverage_unknown", 2: "coverage_unknown"})
         self.assertEqual(result["groups"][0]["total_customer"], 0)
 
-    def test_visually_counted_party_size_is_preserved_for_confidence(self):
+    def test_coverage_and_customer_count_questions_are_not_sent(self):
         def results(q):
             return "3" if "unknown" in q["criteria"] else "fully_grouped" if "fully_grouped" in q["criteria"] else "match"
-        result, _ = self.run_pipeline([trigger(1), trigger(2)], result_for=results)
-        self.assertEqual(result["groups"][0]["total_customer"], 3)
-        self.assertEqual(result["groups"][0]["customer_count_status"], "verified")
+        result, bodies = self.run_pipeline([trigger(1), trigger(2)], result_for=results)
+        self.assertEqual(result["groups"][0]["total_customer"], 0)
+        self.assertEqual(result["groups"][0]["customer_count_status"], "unknown")
+        self.assertFalse(result["diagnostics"]["coverage_api_enabled"])
+        self.assertFalse(result["diagnostics"]["customer_count_api_enabled"])
+        for body in bodies:
+            for q in body["questions"].values():
+                self.assertNotIn("fully_grouped", q["criteria"])
+                self.assertNotIn("nine_plus", q["criteria"])
+
+    def test_local_coverage_derivation_never_calls_jev(self):
+        engine = Mock(rows={1: {}, 2: {}, 3: {}})
+        self.assertEqual(pipeline.coverage_for(engine, [{"entry": [1], "exit": [2]}], 1, "adjacent"),
+                         {1: "coverage_unknown", 2: "coverage_unknown", 3: "unresolved"})
+        engine.evaluate.assert_not_called()
 
     def test_non_customer_is_excluded_from_all_matching(self):
         row = trigger(1)
