@@ -6,7 +6,7 @@ The default grouping architecture is now:
 
 ```text
 existing trigger selection / retrieval gating / cached non-customer exclusions
-  -> Batched Adjacent -> Batched Sliding -> Bidirectional Expand
+  -> Batched Adjacent -> Bidirectional Expand
   -> existing membership persistence -> existing Confidence Analysis worker
 ```
 
@@ -32,7 +32,9 @@ selected option is accepted without a confidence cutoff; a selected `both` is
 never silently converted into a different single exit. Global maximum visit
 duration is also enforced.
 
-Sliding replaces Direct's free-form whole-chunk group generation. It considers
+Sliding is temporarily disabled (`SLIDE_ENABLED = False` in
+`grouping_matching_settings.py`); its implementation remains available for rollback.
+When enabled, Sliding replaces Direct's free-form whole-chunk group generation. It considers
 unresolved, partially grouped and unknown-coverage triggers, regardless of entry
 signal, in overlapping windows. Image count, trigger count and first-to-last time
 span are enforced simultaneously. Each chronological pair is asked independently;
@@ -42,11 +44,13 @@ the planner always advances. A cached pair is not purchased again at an overlapp
 window or in Expand.
 
 Expand uses the original eligible timeline, not the compacted unresolved list.
-Each reference not confidently fully covered checks the previous two and next
+Only triggers without an accepted group initiate checks against the previous two and next
 two triggers, including already-grouped and identity-bearing triggers. Matching
 always uses chronological entry-before-exit order. Pair durations and period end
 remain hard limits. Overlapping reference neighbourhoods share request images and
 questions; no first-candidate or final-candidate forced match is performed.
+Already-grouped neighbours remain valid candidates for overlapping customer events,
+but two already-grouped triggers never initiate a new comparison with each other.
 
 Slide accepts Jev's selected `match` or `partial_match` without a probability or
 confidence cutoff, including its shared-event decisions. `no_match`, `uncertain`,
@@ -125,7 +129,7 @@ stage can still have valid completed groups; it records partial-error diagnostic
 without accusing anyone of theft. Batch success means the orchestration finished,
 not that every trigger was matched or that every API call succeeded.
 
-Script Runs show grouping stages Adjacent, Sliding (`grouping (s)`), Expand and a
+New Script Runs show grouping stages Adjacent, Expand and a
 parent summary. Per-request details include IDs, timestamps/span, image/question
 counts, model, results, usage, actual reported cost and duration. Stage/run totals
 include requests, image submissions, matching questions, cache hits, failures,
@@ -139,10 +143,12 @@ applied. The new pipeline refuses to run without `membership_key`; it never chan
 the schema on startup. No additional schema migration is required. Deploy API,
 grouping worker and dashboard together.
 
-Reruns offer Adjacent -> Sliding -> Expand, Sliding -> Expand, or Expand only.
+Reruns offer Adjacent -> Expand or Expand only. Slide reruns are temporarily rejected.
 Earlier-stage groups/coverage are retained from versioned checkpoints. Changed
 frames/settings or legacy checkpoints require restarting at Adjacent. Legacy
-`direct` client input maps to Sliding in the new architecture.
+`direct` client input is also rejected while Slide is disabled. Expand reruns seed
+from Adjacent, not a historical Slide checkpoint, so historical Slide output is
+recomputed rather than silently retained.
 
 Select `legacy` in Grouping Architecture for controlled A/B tests or rollback.
 The old Adjacent/Direct/forward Expand code and its provider/duration settings

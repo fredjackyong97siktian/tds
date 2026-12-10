@@ -70,6 +70,20 @@ class PlanningTests(unittest.TestCase):
         jobs = pipeline.expand_jobs(rows, {}, [{"entry": [1], "exit": [2]}], MatchingSettings(), BASE + timedelta(hours=1))
         self.assertEqual(jobs, [])
 
+    def test_expand_only_unresolved_references_can_use_grouped_neighbours(self):
+        rows = [trigger(i) for i in range(1, 6)]
+        groups = [{"entry": [2], "exit": [3]}, {"entry": [4], "exit": [5]}]
+        coverage = {i: "coverage_unknown" for i in range(1, 6)}
+        coverage[1] = "unresolved"
+        jobs = pipeline.expand_jobs(rows, coverage, groups, MatchingSettings(), BASE + timedelta(hours=1))
+        self.assertEqual([j["ids"] for j in jobs], [[1, 2], [1, 3]])
+
+    def test_expand_no_requests_when_all_triggers_already_grouped(self):
+        rows = [trigger(i) for i in range(1, 5)]
+        groups = [{"entry": [1], "exit": [2]}, {"entry": [3], "exit": [4]}]
+        self.assertEqual(pipeline.expand_jobs(rows, {i: "coverage_unknown" for i in range(1, 5)},
+                                             groups, MatchingSettings(), BASE + timedelta(hours=1)), [])
+
     def test_adjacent_36_image_shared_batch_replaces_three_requests(self):
         rows = [trigger(1, identity=True), trigger(2, identity=True), trigger(3, identity=True), trigger(4), trigger(5)]
         jobs = [{"ids": [check["entry_id"], *[r["trigger_id"] for r in check["candidates"]]]} for check in workflow._plan_grouping_adjacent_checks(rows)]
@@ -87,6 +101,19 @@ class PlanningTests(unittest.TestCase):
         for kwargs in ({"overlap": 6}, {"max_images": 0}, {"visit_minutes": 0}, {"model": "xiaomi/mimo"}):
             with self.assertRaises(ValidationError):
                 MatchingSettings(**kwargs)
+
+    def test_estimate_excludes_slide_and_accounts_for_expand(self):
+        with patch.object(grouping_matching_settings, "load", return_value=MatchingSettings()):
+            result = grouping_estimate.estimate_inputs(Mock(), [[trigger(1), trigger(2)]])
+        self.assertFalse(result["direct_enabled"])
+        self.assertEqual(result["sliding_batches_estimate"], 0)
+        self.assertEqual(result["expand_requests_estimate"], 1)
+        self.assertGreater(result["estimated_seconds_max"], 0)
+
+    def test_disabled_slide_preview_returns_clear_validation_error(self):
+        with patch.object(grouping_matching_settings, "load", return_value=MatchingSettings()):
+            with self.assertRaisesRegex(ValueError, "disabled"):
+                grouping_estimate.preview_grouping(Mock(), mode="retry", batch_id=1, start_stage="sliding")
 
 
 class ComparisonTests(unittest.TestCase):
@@ -301,7 +328,8 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result["groups"], [])
         self.assertEqual(result["open_entries"], [1])
         self.assertEqual(result["unknown"], [2, 3])
-        self.assertEqual(set(result["diagnostics"]["stages"]), {"adjacent", "sliding", "expand"})
+        self.assertEqual(set(result["diagnostics"]["stages"]), {"adjacent", "expand"})
+        self.assertFalse(result["diagnostics"]["sliding_enabled"])
         self.assertTrue(all(body["model"].startswith("typesafe/jev") for body in bodies))
 
     def test_end_to_end_missing_signal_forms_verified_visit(self):
@@ -360,23 +388,27 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(measure(truth, truth)["shared_trigger_recovery_rate"], 1)
         self.assertEqual(measure(truth, wrong)["incorrect_groups"], 1)
 
-    def test_new_rerun_uses_sliding_checkpoint_and_rejects_legacy(self):
+    def test_expand_rerun_uses_adjacent_checkpoint_and_rejects_slide(self):
         checkpoint = {"version": 1, "architecture": pipeline.VERSION, "input_trigger_ids": [1, 2],
                       "groups": [], "remaining_trigger_ids": [1, 2]}
-        batch = {"id": 1, "result_payload": {"stage_checkpoints": {"adjacent": checkpoint, "sliding": checkpoint}}}
+        batch = {"id": 1, "result_payload": {"stage_checkpoints": {"adjacent": checkpoint, "sliding": {**checkpoint, "notes": ["old Slide"]}}}}
         with patch.object(workflow.repositories, "list_grouping_items", return_value=[{"trigger_id": 1}, {"trigger_id": 2}]):
             result = grouping_rerun.prepare(Mock(), batch, "expand", architecture="sliding")
             self.assertEqual(result["rerun_seed"], checkpoint)
+            self.assertEqual(set(result["stage_checkpoints"]), {"adjacent"})
+            self.assertEqual([o["stage"] for o in grouping_rerun.options(Mock(), batch, architecture="sliding")], ["adjacent", "expand"])
+            with self.assertRaisesRegex(ValueError, "disabled"):
+                grouping_rerun.prepare(Mock(), batch, "sliding", architecture="sliding")
             batch["result_payload"]["stage_checkpoints"]["adjacent"] = {**checkpoint, "architecture": "legacy"}
             with self.assertRaises(ValueError):
-                grouping_rerun.prepare(Mock(), batch, "sliding", architecture="sliding")
+                grouping_rerun.prepare(Mock(), batch, "expand", architecture="sliding")
 
-    def test_sliding_rerun_keeps_adjacent_and_does_not_send_adjacent_questions(self):
+    def test_expand_rerun_keeps_adjacent_and_does_not_send_adjacent_questions(self):
         rows = [trigger(1, identity=True), trigger(2), trigger(3)]
         def results(q):
             return "candidate_1" if "candidate_1" in q["criteria"] else "coverage_unknown" if "coverage_unknown" in q["criteria"] else "no_match"
         original, _ = self.run_pipeline(rows, result_for=results)
-        payload = {"rerun_start_stage": "sliding", "rerun_seed": original["stage_checkpoints"]["adjacent"],
+        payload = {"rerun_start_stage": "expand", "rerun_seed": original["stage_checkpoints"]["adjacent"],
                    "stage_checkpoints": {"adjacent": original["stage_checkpoints"]["adjacent"]}}
         rerun, bodies = self.run_pipeline(rows, result_for=results, batch_payload=payload)
         self.assertEqual(rerun["groups"][0]["entry"], [1])

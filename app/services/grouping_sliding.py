@@ -42,9 +42,10 @@ def valid_pair(a, b, settings, window_end):
 def expand_jobs(rows, coverage, groups, settings, window_end):
     rows = sorted(rows, key=lambda row: (comparison.stamp(row), int(row["trigger_id"])))
     existing = {(group["entry"][0], exit_id) for group in groups for exit_id in group["exit"]}
+    used = {i for group in groups for i in group["entry"] + group["exit"]}
     seen, jobs = set(), []
     for index, row in enumerate(rows):
-        if coverage.get(int(row["trigger_id"])) == "fully_grouped":
+        if int(row["trigger_id"]) in used or coverage.get(int(row["trigger_id"])) == "fully_grouped":
             continue
         neighbours = rows[max(0, index - settings.expand_before):index] + rows[index + 1:index + 1 + settings.expand_after]
         for other in neighbours:
@@ -162,6 +163,9 @@ def run(db, *, batch_id):
         start_stage = "sliding"  # Compatibility with old clients; never call MiMo in this architecture.
     if start_stage not in STAGES:
         raise ValueError("Invalid Jev grouping starting stage.")
+    stages = config.active_stages()
+    if start_stage not in stages:
+        raise ValueError("Slide is temporarily disabled. Choose Adjacent or Expand.")
     if start_stage != "adjacent":
         seed = grouping_rerun.validate_checkpoint(payload.get("rerun_seed"), sorted(items))
         if seed.get("architecture") != VERSION:
@@ -174,13 +178,14 @@ def run(db, *, batch_id):
             raise ValueError("Retained groups no longer have usable frames. Rerun from Adjacent first.")
         groups = seed["groups"]
         coverage = coverage_for(engine, groups, None, start_stage)
-        checkpoints = payload.get("stage_checkpoints") or {}
+        checkpoints = {key: value for key, value in (payload.get("stage_checkpoints") or {}).items()
+                       if key in stages and stages.index(key) < stages.index(start_stage)}
     model_label = "openrouter-" + settings.model.removeprefix("typesafe/")
     summary_run = workflow._create_gemini_script_run(db, session_id=None, trigger_id=None,
         script_name="grouping", model_name=f"{model_label}_grouping_summary",
         runner_payload={"batch_id": batch_id, "location_id": batch["location_id"], "architecture": VERSION})
     repositories.update_grouping_batch(db, batch_id, {"script_run_id": summary_run})
-    for stage in STAGES[STAGES.index(start_stage):]:
+    for stage in stages[stages.index(start_stage):]:
         logger.info("Grouping batch_id=%s stage=%s started model=%s", batch_id, STAGE_LABELS[stage], settings.model)
         run_id = workflow._create_gemini_script_run(db, session_id=None, trigger_id=None,
             script_name="grouping", model_name=f"{model_label}_grouping_{stage}",
@@ -256,6 +261,7 @@ def run(db, *, batch_id):
         "stage_checkpoints": checkpoints, "rerun_start_stage": start_stage,
         "diagnostics": {"architecture": VERSION, "model": settings.model, "settings": settings.model_dump(),
             "coverage_api_enabled": False, "customer_count_api_enabled": False,
+            "sliding_enabled": config.SLIDE_ENABLED,
             "stages": stage_stats, "totals": engine.metrics, "trigger_count": len(rows),
             "total_processing_duration_seconds": round(time.monotonic() - run_started, 3),
             "coverage_counts": {kind: list(coverage.values()).count(kind) for kind in ("unresolved", "partially_grouped", "fully_grouped", "coverage_unknown")}}}

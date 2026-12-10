@@ -4,6 +4,7 @@ import copy
 import json
 
 from .. import repositories
+from . import grouping_matching_settings
 
 STAGES = ("adjacent", "direct", "expand")
 
@@ -45,11 +46,13 @@ def prepare(db, batch, start_stage, *, architecture=None):
         raise ValueError("Sliding is not enabled in the legacy architecture. Choose Direct or switch architecture.")
     payload = object_payload(batch.get("result_payload"))
     if architecture == "sliding" or (architecture is None and payload.get("architecture") == "jev-sliding-v1") or start_stage == "sliding":
-        stages = ("adjacent", "sliding", "expand")
+        stages = grouping_matching_settings.active_stages()
         start_stage = "sliding" if start_stage == "direct" else start_stage
+        if start_stage not in stages:
+            raise ValueError("Slide is temporarily disabled. Choose Adjacent or Expand.")
         trigger_ids = sorted({int(row["trigger_id"]) for row in repositories.list_grouping_items(db, int(batch["id"]))})
         checkpoints = copy.deepcopy(payload.get("stage_checkpoints") or {})
-        previous = {"sliding": "adjacent", "expand": "sliding"}.get(start_stage)
+        previous = stages[stages.index(start_stage) - 1] if start_stage != stages[0] else None
         seed = validate_checkpoint(checkpoints.get(previous), trigger_ids) if previous else None
         if seed and seed.get("architecture") != "jev-sliding-v1":
             raise ValueError("Earlier results use legacy grouping. Rerun from Adjacent to use Sliding.")
@@ -86,7 +89,7 @@ def prepare(db, batch, start_stage, *, architecture=None):
 
 def options(db, batch, *, architecture=None):
     result = []
-    stages = ("adjacent", "sliding", "expand") if architecture == "sliding" else STAGES
+    stages = grouping_matching_settings.active_stages() if architecture == "sliding" else STAGES
     for stage in stages:
         try:
             prepare(db, batch, stage, architecture=architecture)
