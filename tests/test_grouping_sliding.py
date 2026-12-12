@@ -281,11 +281,31 @@ class ResolutionTests(unittest.TestCase):
             pipeline.accept_pairs(engine, [({"kind": "pair", "ids": [1, 2]}, answer(choice, compare.PAIR_CRITERIA))], groups, 9, "sliding", [])
             self.assertEqual(groups, [])
 
-    def test_expand_preserves_probability_safeguard(self):
-        engine = Mock(settings=MatchingSettings())
-        groups = []
-        pipeline.accept_pairs(engine, [({"kind": "pair", "ids": [1, 2]}, answer("match", compare.PAIR_CRITERIA, .7))], groups, 9, "expand", [])
-        self.assertEqual(groups, [])
+    def test_expand_accepts_selected_match_regardless_of_probability(self):
+        for choice in ("match", "partial_match"):
+            with self.subTest(choice=choice):
+                engine = Mock(rows={i: trigger(i) for i in (1, 2)}, settings=MatchingSettings(pair_min_probability=1))
+                groups, notes = [], []
+                pipeline.accept_pairs(engine, [({"kind": "pair", "ids": [1, 2]}, answer(choice, compare.PAIR_CRITERIA, .47))], groups, 9, "expand", notes)
+                self.assertEqual([(g["entry"], g["exit"]) for g in groups], [([1], [2])])
+                self.assertEqual(groups[0]["score"], .47)
+                self.assertEqual(notes, [])
+
+    def test_expand_shared_event_choice_has_no_probability_cutoff(self):
+        for choice in ("distinct_visit", "same_visit", "conflict", "uncertain"):
+            with self.subTest(choice=choice):
+                engine = Mock(rows={i: trigger(i) for i in (1, 2, 3)}, settings=MatchingSettings())
+                engine.evaluate.return_value = [({}, answer(choice, {"distinct_visit", "same_visit", "conflict", "uncertain"}, .4))]
+                groups = [{"group_id": 1, "entry": [1], "exit": [2]}]
+                pipeline.accept_pairs(engine, [({"kind": "pair", "ids": [1, 3]}, answer("match", compare.PAIR_CRITERIA, .47))], groups, 9, "expand", [])
+                self.assertEqual(len(groups), 2 if choice == "distinct_visit" else 1)
+                self.assertEqual(groups[0]["exit"], [2, 3] if choice == "same_visit" else [2])
+
+    def test_expand_negative_and_uncertain_answers_remain_unresolved(self):
+        for choice in ("no_match", "uncertain"):
+            engine, groups = Mock(settings=MatchingSettings()), []
+            pipeline.accept_pairs(engine, [({"kind": "pair", "ids": [1, 2]}, answer(choice, compare.PAIR_CRITERIA))], groups, 9, "expand", [])
+            self.assertEqual(groups, [])
 
 
 class PipelineTests(unittest.TestCase):

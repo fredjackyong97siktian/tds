@@ -55,9 +55,9 @@ but two already-grouped triggers never initiate a new comparison with each other
 Slide accepts Jev's selected `match` or `partial_match` without a probability or
 confidence cutoff, including its shared-event decisions. `no_match`, `uncertain`,
 and shared-event conflicts remain unresolved. Recorded probabilities are retained.
-Expand retains the configurable `pair_min_probability` safeguard (default 0.80)
-for matches and shared-event verification. This is the selected Choice option's
-probability, not Choice confidence. Partial matches must identify an actual
+Expand also follows the selected answer without probability or confidence cutoffs,
+including shared-event verification. The legacy `pair_min_probability` field is
+retained for saved-settings compatibility only and is not applied. Partial matches must identify an actual
 earlier entry and later exit of the same person, not mere similarity.
 
 ## Shared Events And Coverage

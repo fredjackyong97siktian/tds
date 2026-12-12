@@ -64,15 +64,10 @@ def group_context(groups):
 
 def accept_pairs(engine, proposals, groups, run_id, stage, notes):
     """Never union connected components; shared events need their own visual check."""
-    threshold = engine.settings.pair_min_probability
-    enforce_probability = stage != "sliding"
     for job, answer in proposals:
         if job["kind"] != "pair" or answer.get("choice") not in {"match", "partial_match"}:
             continue
         score = answer["probabilities"][answer["choice"]]
-        if enforce_probability and score < threshold:
-            notes.append(f"{stage}: pair {job['ids']} left unresolved below verification probability {threshold}.")
-            continue
         a, b = job["ids"]
         if any(a in group["entry"] and b in group["exit"] for group in groups):
             continue
@@ -88,7 +83,7 @@ def accept_pairs(engine, proposals, groups, run_id, stage, notes):
             except ValueError:
                 relation = {}
             choice = relation.get("choice")
-            if choice not in {"distinct_visit", "same_visit"} or (enforce_probability and relation.get("probabilities", {}).get(choice, 0) < threshold):
+            if choice not in {"distinct_visit", "same_visit"}:
                 notes.append(f"{stage}: shared pair {[a, b]} held unresolved; separate customer events were not established.")
                 continue
             if choice == "same_visit":
