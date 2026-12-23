@@ -9559,6 +9559,8 @@ def _finalize_remote_grouping_script_run(
             logger.exception("Could not restore grouping frame assets after failure batch_id=%s", batch_id)
         return result
     _persist_grouping_items_from_summary(db, batch_id=batch_id, grouping_summary=grouping_summary)
+    from . import grouping_result_summary
+    grouping_result_summary.refresh_completed_batch(db, repositories.get_grouping_batch(db, batch_id))
     try:
         processed_count = repositories.mark_grouping_batch_frame_assets_processed(db, batch_id)
         logger.info("Marked grouping frame assets processed batch_id=%s count=%s", batch_id, processed_count)

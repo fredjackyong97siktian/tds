@@ -1,4 +1,8 @@
-"""Batch trigger references used for non-customer exclusions in result summaries."""
+"""Persist display-only unknown counts when grouping or person evidence changes."""
+import json
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 def trigger_ids(values):
@@ -33,16 +37,53 @@ def result_trigger_ids(payload):
     return result
 
 
-def annotate_batches(db, rows):
+def refresh_for_triggers(db, references):
+    try:
+        return _refresh_for_triggers(db, references)
+    except Exception:
+        db.rollback()
+        logger.exception("Could not refresh saved grouping display counts for triggers=%s", sorted(references))
+        return 0
+
+
+def _refresh_for_triggers(db, references):
     from .. import repositories
 
-    references = {value for row in rows for value in result_trigger_ids(row.get("result_payload"))}
     if not references:
-        return
-    excluded = repositories.list_confirmed_non_customer_trigger_ids(db, sorted(references))
+        return 0
+    rows = repositories.list_grouping_summary_refresh_candidates(db, sorted(references))
+    all_ids = {value for row in rows for value in result_trigger_ids(row.get("result_payload"))}
+    excluded = repositories.list_confirmed_non_customer_trigger_ids(db, sorted(all_ids))
+    grouped = repositories.list_completed_grouping_trigger_ids(db, sorted(all_ids))
+    changed = 0
     for row in rows:
         payload = row.get("result_payload")
-        if isinstance(payload, dict):
-            relevant = result_trigger_ids(payload)
-            saved = trigger_ids(payload.get("excluded_non_customer_trigger_ids"))
-            row["result_payload"] = {**payload, "excluded_non_customer_trigger_ids": sorted(saved | (excluded & relevant))}
+        if not isinstance(payload, dict):
+            continue
+        relevant = result_trigger_ids(payload)
+        diagnostics = payload.get("diagnostics") or {}
+        expand = (diagnostics.get("expand") or {}) if isinstance(diagnostics, dict) else {}
+        saved = trigger_ids(payload.get("excluded_non_customer_trigger_ids"))
+        if isinstance(expand, dict):
+            saved.update(trigger_ids(expand.get("excluded_non_customer_trigger_ids")))
+        non_customers = saved | (excluded & relevant)
+        unknown = trigger_ids(payload.get("unknown"))
+        remaining = unknown - non_customers - grouped
+        display = {"version": 1, "unknown_count": len(remaining),
+                   "unknown_trigger_ids": sorted(remaining),
+                   "resolved_trigger_ids": sorted(unknown & grouped),
+                   "excluded_non_customer_trigger_ids": sorted(non_customers)}
+        if display != payload.get("result_display"):
+            repositories.save_grouping_result_display(db, int(row["id"]), display)
+            changed += 1
+    return changed
+
+
+def refresh_completed_batch(db, batch):
+    payload = batch.get("result_payload")
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            return 0
+    return refresh_for_triggers(db, result_trigger_ids(payload))

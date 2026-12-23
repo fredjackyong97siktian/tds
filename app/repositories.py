@@ -1929,6 +1929,10 @@ def set_trigger_motion_person_present(
     )
     db.commit()
 
+    if not present:
+        from .services import grouping_result_summary
+        grouping_result_summary.refresh_for_triggers(db, {trigger_id})
+
 
 def get_trigger_appearances(db: Session, trigger_ids: list[int]) -> dict[int, dict[str, Any]]:
     if not trigger_ids:
@@ -3303,6 +3307,49 @@ def get_grouping_batch(db: Session, batch_id: int) -> dict[str, Any]:
     return row
 
 
+def list_grouping_summary_refresh_candidates(db: Session, trigger_ids: list[int]) -> list[dict[str, Any]]:
+    if not trigger_ids:
+        return []
+    query = text(f"""select b.id, b.result_payload from {_table('filter_grouping_batch')} b
+        where b.status = 'success' and b.id in (
+            select gi.batch_id from {_table('filter_grouping_item')} gi where gi.trigger_id in :ids
+        ) order by b.id""").bindparams(bindparam("ids", expanding=True))
+    rows = _fetch_all_dicts(db.execute(query, {"ids": sorted(set(trigger_ids))}))
+    for row in rows:
+        if isinstance(row.get("result_payload"), str):
+            try:
+                row["result_payload"] = json.loads(row["result_payload"])
+            except ValueError:
+                row["result_payload"] = None
+    return rows
+
+
+def list_completed_grouping_trigger_ids(db: Session, trigger_ids: list[int]) -> set[int]:
+    if not trigger_ids:
+        return set()
+    query = text(f"""select distinct gi.trigger_id from {_table('filter_grouping_item')} gi
+        join {_table('filter_grouping_batch')} b on b.id = gi.batch_id
+        where b.status = 'success' and gi.status = 'grouped'
+          and gi.role in ('entry', 'exit') and gi.group_key is not null
+          and exists (
+              select 1 from {_table('filter_grouping_item')} other
+              where other.batch_id = gi.batch_id and other.group_key = gi.group_key
+                and other.status = 'grouped' and other.role in ('entry', 'exit') and other.role <> gi.role
+          )
+          and gi.trigger_id in :ids""").bindparams(bindparam("ids", expanding=True))
+    rows = _fetch_all_dicts(db.execute(query, {"ids": sorted(set(trigger_ids))}))
+    return {int(row["trigger_id"]) for row in rows}
+
+
+def save_grouping_result_display(db: Session, batch_id: int, display: Mapping[str, Any]) -> None:
+    # Update only derived display metadata, preserving raw model output/checkpoints.
+    db.execute(text(f"""update {_table('filter_grouping_batch')}
+        set result_payload = json_set(result_payload, '$.result_display', json_extract(:display, '$'))
+        where id = :batch_id and status = 'success'"""),
+        {"batch_id": batch_id, "display": _json_dumps(display)})
+    db.commit()
+
+
 def update_grouping_batch(db: Session, batch_id: int, payload: Mapping[str, Any]) -> dict[str, Any]:
     table_name = _table("filter_grouping_batch")
     db.execute(
@@ -3333,7 +3380,12 @@ def update_grouping_batch(db: Session, batch_id: int, payload: Mapping[str, Any]
         },
     )
     db.commit()
-    return get_grouping_batch(db, batch_id)
+    batch = get_grouping_batch(db, batch_id)
+    if payload.get("result_payload") is not None and batch.get("status") == "success":
+        from .services import grouping_result_summary
+        grouping_result_summary.refresh_completed_batch(db, batch)
+        batch = get_grouping_batch(db, batch_id)
+    return batch
 
 
 def reset_grouping_batch_for_retry(db: Session, batch_id: int) -> dict[str, Any]:
@@ -3556,8 +3608,6 @@ def list_recent_grouping_batches(db: Session, limit: int = 50, *, offset: int = 
             except json.JSONDecodeError:
                 pass
         row["confidence_running"] = bool(row.get("confidence_running"))
-    from .services import grouping_result_summary
-    grouping_result_summary.annotate_batches(db, rows)
     return rows
 
 
