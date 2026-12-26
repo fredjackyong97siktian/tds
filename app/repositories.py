@@ -2939,6 +2939,8 @@ def _normalize_mysql_time_value(value: Any) -> Any:
 
 
 def upsert_filter_time_period(db: Session, payload: Mapping[str, Any]) -> dict[str, Any]:
+    from .services.period_weekdays import validate_metadata
+    validate_metadata(payload.get("metadata"))
     table_name = _table("filter_time_period")
     params = {
         "location_id": payload.get("location_id"),

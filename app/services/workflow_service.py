@@ -5012,25 +5012,29 @@ def _grouping_candidate_periods_for_location(periods: list[dict[str, Any]], loca
     return local_periods if local_periods else [period for period in periods if period.get("location_id") is None]
 
 
-def _selected_grouping_periods_for_location(periods: list[dict[str, Any]], location_id: int) -> list[dict[str, Any]]:
+def _selected_grouping_periods_for_location(periods: list[dict[str, Any]], location_id: int, *, now: datetime | None = None) -> list[dict[str, Any]]:
+    from .period_weekdays import enabled_on
+    current = now if now is not None else _time_period_now()
     return [
         period
         for period in _grouping_candidate_periods_for_location(periods, location_id)
-        if bool(period.get("selected"))
+        if enabled_on(period, _last_completed_period_window(period, now=current)[0])
     ]
 
 
-def _unselected_grouping_periods_for_location(periods: list[dict[str, Any]], location_id: int) -> list[dict[str, Any]]:
+def _unselected_grouping_periods_for_location(periods: list[dict[str, Any]], location_id: int, *, now: datetime | None = None) -> list[dict[str, Any]]:
     # The other half of _selected_grouping_periods_for_location's candidate
     # set - periods that exist and apply to this location but aren't turned
     # on. prepare_due_grouping_batches still creates a 'avoid' batch row for
     # these once their window closes, purely so the Grouping/Report list has
     # a complete picture of every window (on or off) instead of a gap that
     # looks identical to a genuinely missed one.
+    from .period_weekdays import enabled_on
+    current = now if now is not None else _time_period_now()
     return [
         period
         for period in _grouping_candidate_periods_for_location(periods, location_id)
-        if not bool(period.get("selected"))
+        if not enabled_on(period, _last_completed_period_window(period, now=current)[0])
     ]
 
 
@@ -5297,7 +5301,7 @@ def prepare_due_grouping_batches(db: Session) -> list[dict[str, Any]]:
     prepared: list[dict[str, Any]] = []
     current = _time_period_now()
     for location_id in location_ids:
-        for period in _unselected_grouping_periods_for_location(periods, location_id):
+        for period in _unselected_grouping_periods_for_location(periods, location_id, now=current):
             period_window_start, period_window_end = _last_completed_period_window(period, now=current)
             if period_window_end > current:
                 continue
@@ -5338,7 +5342,7 @@ def prepare_due_grouping_batches(db: Session) -> list[dict[str, Any]]:
                 db,
                 int(avoid_batch["id"]),
                 {
-                    "issue_reason": "Period is not active for this location - not automatically processed.",
+                    "issue_reason": "Period is not active for this location on the window's start day - not automatically processed.",
                     "finished_at": datetime.now(UTC),
                 },
             )
@@ -5353,7 +5357,7 @@ def prepare_due_grouping_batches(db: Session) -> list[dict[str, Any]]:
                 period_window_end,
             )
 
-        selected_periods = _selected_grouping_periods_for_location(periods, location_id)
+        selected_periods = _selected_grouping_periods_for_location(periods, location_id, now=current)
         if not selected_periods:
             continue
         # Give every trigger inside one of THIS cycle's actual due-batch
