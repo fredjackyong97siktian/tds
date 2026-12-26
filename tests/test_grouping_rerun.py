@@ -11,6 +11,9 @@ from app.services import grouping_matching_settings
 
 class GroupingRerunTests(unittest.TestCase):
     def setUp(self):
+        expand_patcher = patch.object(grouping_matching_settings, "EXPAND_ENABLED", True)
+        expand_patcher.start()
+        self.addCleanup(expand_patcher.stop)
         patcher = patch.object(grouping_matching_settings, "load", return_value=grouping_matching_settings.MatchingSettings(architecture="legacy"))
         patcher.start()
         self.addCleanup(patcher.stop)

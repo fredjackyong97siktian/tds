@@ -55,20 +55,22 @@ def estimate_inputs(db: Any, batches: list[list[dict[str, Any]]], *, start_stage
         # Before Adjacent answers exist, assume all triggers may remain unresolved.
         from datetime import timedelta
         expand_requests = 0
-        for rows in framed:
-            if rows:
-                jobs = grouping_sliding.expand_jobs(rows, {}, [], matching,
-                    max(grouping_comparisons.stamp(row) for row in rows) + timedelta(microseconds=1))
-                expand_requests += len(list(grouping_comparisons.pack(jobs, {int(r["trigger_id"]): r for r in rows}, matching)))
+        if grouping_matching_settings.EXPAND_ENABLED:
+            for rows in framed:
+                if rows:
+                    jobs = grouping_sliding.expand_jobs(rows, {}, [], matching,
+                        max(grouping_comparisons.stamp(row) for row in rows) + timedelta(microseconds=1))
+                    expand_requests += len(list(grouping_comparisons.pack(jobs, {int(r["trigger_id"]): r for r in rows}, matching)))
         requests = adjacent_requests + windows + expand_requests
         return {"architecture": grouping_sliding.VERSION, "batch_count": len(framed),
             "trigger_count": sum(map(len, framed)), "image_count": sum(len(r["frames"]) for rows in framed for r in rows),
             "adjacent_checks": checks, "adjacent_requests_estimate": adjacent_requests,
             "direct_chunks_estimate": windows, "direct_enabled": grouping_matching_settings.SLIDE_ENABLED and start_stage != "expand", "sliding_batches_estimate": windows,
             "expand_requests_estimate": expand_requests,
+            "expand_enabled": grouping_matching_settings.EXPAND_ENABLED,
             "estimated_seconds_min": requests * 30, "estimated_seconds_max": requests * 120,
             "timing_basis": "rough_fallback", "adjacent_sample_runs": 0, "direct_sample_runs": 0,
-            "note": "Adjacent and Expand estimate before matches/cache hits; Slide is temporarily disabled. Expand assumes all triggers remain unresolved, so actual calls can be fewer. Shared-event checks, context splitting and queue waiting are additional; this is not a maximum."}
+            "note": f"Enabled stages: {', '.join(grouping_matching_settings.active_stages())}. Estimate before matches/cache hits. Shared-event checks, context splitting and queue waiting are additional; this is not a maximum."}
     framed_batches = [[item for item in batch if item.get("frames")] for batch in batches]
     checks = sum(len(workflow._plan_grouping_adjacent_checks(batch)) for batch in framed_batches) if start_stage == "adjacent" else 0
     direct_enabled = start_stage != "expand" and (force_direct or workflow.settings.grouping_direct_enabled)
@@ -85,6 +87,7 @@ def estimate_inputs(db: Any, batches: list[list[dict[str, Any]]], *, start_stage
         "adjacent_checks": checks,
         "direct_chunks_estimate": chunks,
         "direct_enabled": direct_enabled,
+        "expand_enabled": grouping_matching_settings.EXPAND_ENABLED,
         "estimated_seconds_min": math.ceil(seconds * 0.7),
         "estimated_seconds_max": math.ceil(seconds * (1.6 if has_history else 2)),
         "timing_basis": "recent_runs" if has_history else "rough_fallback",
@@ -103,8 +106,10 @@ def preview_grouping(db: Any, *, mode: str, batch_id: int | None = None,
         start_stage = "sliding"
 
     grouping_rerun.validate_stage(start_stage)
+    if start_stage == "expand" and not grouping_matching_settings.EXPAND_ENABLED:
+        raise ValueError("Expand is temporarily disabled. Rerun from Adjacent.")
     if architecture == "sliding" and start_stage not in grouping_matching_settings.active_stages():
-        raise ValueError("Slide is temporarily disabled. Choose Adjacent or Expand.")
+        raise ValueError("Requested grouping stage is temporarily disabled. Rerun from Adjacent.")
     if mode == "retry":
         if batch_id is None:
             raise ValueError("Batch ID is required.")

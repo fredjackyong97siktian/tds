@@ -160,7 +160,7 @@ def run(db, *, batch_id):
         raise ValueError("Invalid Jev grouping starting stage.")
     stages = config.active_stages()
     if start_stage not in stages:
-        raise ValueError("Slide is temporarily disabled. Choose Adjacent or Expand.")
+        raise ValueError("Requested grouping stage is temporarily disabled. Rerun from Adjacent.")
     if start_stage != "adjacent":
         seed = grouping_rerun.validate_checkpoint(payload.get("rerun_seed"), sorted(items))
         if seed.get("architecture") != VERSION:
@@ -257,6 +257,7 @@ def run(db, *, batch_id):
         "diagnostics": {"architecture": VERSION, "model": settings.model, "settings": settings.model_dump(),
             "coverage_api_enabled": False, "customer_count_api_enabled": False,
             "sliding_enabled": config.SLIDE_ENABLED,
+            "expand_enabled": config.EXPAND_ENABLED,
             "stages": stage_stats, "totals": engine.metrics, "trigger_count": len(rows),
             "total_processing_duration_seconds": round(time.monotonic() - run_started, 3),
             "coverage_counts": {kind: list(coverage.values()).count(kind) for kind in ("unresolved", "partially_grouped", "fully_grouped", "coverage_unknown")}}}

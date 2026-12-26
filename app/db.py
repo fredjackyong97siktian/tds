@@ -1,4 +1,5 @@
 from collections.abc import Generator
+from fastapi import HTTPException, Request
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -57,8 +58,12 @@ VectorSessionLocal = sessionmaker(
 )
 
 
-def get_transaction_db() -> Generator[Session, None, None]:
+def get_transaction_db(request: Request = None) -> Generator[Session, None, None]:
+    raw = request.query_params.get("location_id") if request is not None else None
+    if raw is not None and (not raw.isascii() or not raw.isdigit() or len(raw) > 16 or not 0 < int(raw) <= 9007199254740991):
+        raise HTTPException(status_code=422, detail="location_id must be a positive integer.")
     db = TransactionalSessionLocal()
+    db.info["view_location_id"] = int(raw) if raw is not None else None
     try:
         yield db
     finally:

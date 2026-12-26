@@ -42,6 +42,8 @@ def validate_checkpoint(checkpoint, trigger_ids):
 
 def prepare(db, batch, start_stage, *, architecture=None):
     validate_stage(start_stage)
+    if start_stage == "expand" and not grouping_matching_settings.EXPAND_ENABLED:
+        raise ValueError("Expand is temporarily disabled. Rerun from Adjacent.")
     if architecture == "legacy" and start_stage == "sliding":
         raise ValueError("Sliding is not enabled in the legacy architecture. Choose Direct or switch architecture.")
     payload = object_payload(batch.get("result_payload"))
@@ -49,7 +51,7 @@ def prepare(db, batch, start_stage, *, architecture=None):
         stages = grouping_matching_settings.active_stages()
         start_stage = "sliding" if start_stage == "direct" else start_stage
         if start_stage not in stages:
-            raise ValueError("Slide is temporarily disabled. Choose Adjacent or Expand.")
+            raise ValueError("Requested grouping stage is temporarily disabled. Rerun from Adjacent.")
         trigger_ids = sorted({int(row["trigger_id"]) for row in repositories.list_grouping_items(db, int(batch["id"]))})
         checkpoints = copy.deepcopy(payload.get("stage_checkpoints") or {})
         previous = stages[stages.index(start_stage) - 1] if start_stage != stages[0] else None
@@ -89,7 +91,8 @@ def prepare(db, batch, start_stage, *, architecture=None):
 
 def options(db, batch, *, architecture=None):
     result = []
-    stages = grouping_matching_settings.active_stages() if architecture == "sliding" else STAGES
+    stages = grouping_matching_settings.active_stages() if architecture == "sliding" else tuple(
+        stage for stage in STAGES if stage != "expand" or grouping_matching_settings.EXPAND_ENABLED)
     for stage in stages:
         try:
             prepare(db, batch, stage, architecture=architecture)

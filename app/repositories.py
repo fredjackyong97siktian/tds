@@ -9,6 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from .config import settings
+from .location_scope import clause as location_clause, selected_location
 
 PAID_TRANSACTION_ID_COLUMN = "receiptNumber"
 PAID_TRANSACTION_TIME_COLUMN = "Formatted Timestamp"
@@ -380,6 +381,7 @@ def update_cctv_delayed_seconds(
 
 
 def list_cctv(db: Session, location_id: int | None = None) -> list[dict[str, Any]]:
+    location_id = selected_location(db) or location_id
     cctv_table = _table("cctv")
     location_endpoint_table = _table("location_endpoint")
     if location_id is None:
@@ -447,6 +449,7 @@ def get_dashboard_activity_timeseries(db: Session, *, hours: int = 24) -> list[d
             select timestampdiff(hour, trigger_time, :anchor) as bucket_index, count(*) as count
             from {trigger_table}
             where trigger_time >= :start_boundary and trigger_time < :anchor
+            {location_clause(db)}
             group by bucket_index
             """
         ),
@@ -467,6 +470,7 @@ def get_dashboard_activity_timeseries(db: Session, *, hours: int = 24) -> list[d
             where gi.role = 'entry'
               and gi.status = 'grouped'
               and te.trigger_time >= :start_boundary and te.trigger_time < :anchor
+              {location_clause(db, 'te.location_id')}
             group by bucket_index
             """
         ),
@@ -481,6 +485,7 @@ def get_dashboard_activity_timeseries(db: Session, *, hours: int = 24) -> list[d
             from {session_table}
             where status = 'detected'
               and start_time >= :start_boundary and start_time < :anchor
+              {location_clause(db)}
             group by bucket_index
             """
         ),
@@ -496,6 +501,7 @@ def get_dashboard_activity_timeseries(db: Session, *, hours: int = 24) -> list[d
             select timestampdiff(hour, start_time, :anchor) as bucket_index, count(*) as count
             from {session_table}
             where start_time >= :start_boundary and start_time < :anchor
+            {location_clause(db)}
             group by bucket_index
             """
         ),
@@ -520,6 +526,7 @@ def get_dashboard_activity_timeseries(db: Session, *, hours: int = 24) -> list[d
             where gi.role = 'entry'
               and gi.status = 'grouped'
               and te.trigger_time >= :start_boundary and te.trigger_time < :anchor
+              {location_clause(db, 'te.location_id')}
             group by bucket_index
             """
         ),
@@ -564,6 +571,7 @@ def get_customer_group_type_breakdown(db: Session, *, hours: int = 24) -> dict[s
             where gi.role = 'entry'
               and gi.status = 'grouped'
               and te.trigger_time >= :start_boundary and te.trigger_time < :anchor
+              {location_clause(db, 'te.location_id')}
             group by group_type
             """
         ),
@@ -575,6 +583,13 @@ def get_customer_group_type_breakdown(db: Session, *, hours: int = 24) -> dict[s
 def list_theft_transactions(db: Session, limit: int = 50) -> list[dict[str, Any]]:
     table_name = _quote_identifier(settings.theft_transaction_table_name)
     status_column = _quote_identifier(settings.theft_transaction_status_column)
+    location_sql = ""
+    if selected_location(db):
+        column = next((name for name in ("location_id", "locationId", "store_id", "storeId")
+                       if _column_exists(db, settings.theft_transaction_table_name, name)), None)
+        if column is None:
+            return []
+        location_sql = location_clause(db, _quote_identifier(column))
 
     result = db.execute(
         text(
@@ -582,6 +597,7 @@ def list_theft_transactions(db: Session, limit: int = 50) -> list[dict[str, Any]
             select *
             from {table_name}
             where {status_column} = :status_value
+            {location_sql}
             limit :limit
             """
         ),
@@ -670,6 +686,7 @@ def list_thief_alerts(db: Session, limit: int = 100) -> list[dict[str, Any]]:
                    {checked_column} as checked,
                    createdAt as created_at
             from {table_name}
+            {location_clause(db, 'locationId', prefix='where')}
             order by createdAt desc, id desc
             limit :limit
             """
@@ -723,6 +740,7 @@ def get_unchecked_thief_alert_count(db: Session) -> int:
             select count(*) as alert_count
             from {table_name}
             where coalesce({checked_column}, 0) = 0
+            {location_clause(db, 'locationId')}
             """
         )
     )
@@ -834,6 +852,7 @@ def list_locations(db: Session) -> list[dict[str, Any]]:
                    case when e.dahua_password_encrypted is null or e.dahua_password_encrypted = '' then 0 else 1 end as has_password_config
             from {table_name} l
             left join {location_endpoint_table} e on e.location_id = l.{id_column}
+            {location_clause(db, f'l.{id_column}', prefix='where')}
             order by {name_column} asc, {id_column} asc
             """
         )
@@ -1507,6 +1526,7 @@ def list_triggers(db: Session, limit: int = 50, offset: int = 0) -> list[dict[st
                    end as retry_to_status,
                    created_at, updated_at
             from {trigger_table} te
+            {location_clause(db, 'te.location_id', prefix='where')}
             order by trigger_time desc, id desc
             limit :limit
             offset :offset
@@ -1642,6 +1662,7 @@ def _trigger_frame_asset_filters(
 
 
 def count_trigger_frame_assets(db: Session, **filters) -> int:
+    filters["location_id"] = selected_location(db) or filters.get("location_id")
     where_sql, params = _trigger_frame_asset_filters(**filters)
     result = db.execute(text(f"select count(*) as total from {_table('trigger_frame_asset')} fa where {where_sql}"), params)
     return int((result.mappings().first() or {}).get("total") or 0)
@@ -1661,7 +1682,7 @@ def list_trigger_frame_assets(
         raise ValueError("Unsupported frame sort order.")
     frame_asset_table, frame_table, trigger_table = _table("trigger_frame_asset"), _table("trigger_frame"), _table("trigger_event")
     where_sql, params = _trigger_frame_asset_filters(
-        location_id=location_id, start_time=start_time, end_time=end_time, status=status,
+        location_id=selected_location(db) or location_id, start_time=start_time, end_time=end_time, status=status,
         trigger_id=trigger_id, trigger_id_min=trigger_id_min, trigger_id_max=trigger_id_max)
     params.update(limit=limit, offset=max(0, offset))
     result = db.execute(
@@ -2914,6 +2935,11 @@ def list_filter_time_periods(db: Session, *, selected_only: bool = False) -> lis
                 pass
         row["start_time"] = _mysql_time_value_to_clock_string(row.get("start_time"))
         row["end_time"] = _mysql_time_value_to_clock_string(row.get("end_time"))
+    location = selected_location(db)
+    if location is not None:
+        local = [row for row in rows if row.get("location_id") == location]
+        # Match worker semantics: any store-specific schedule replaces the global schedule.
+        return local or [{**row, "location_id": location} for row in rows if row.get("location_id") is None]
     return rows
 
 
@@ -2942,6 +2968,17 @@ def upsert_filter_time_period(db: Session, payload: Mapping[str, Any]) -> dict[s
     from .services.period_weekdays import validate_metadata
     validate_metadata(payload.get("metadata"))
     table_name = _table("filter_time_period")
+    location = payload.get("location_id")
+    if location is not None:
+        # A local schedule replaces globals as a whole. Copy the complete
+        # inherited schedule on first edit so editing one row cannot drop others.
+        exists = db.execute(text(f"select count(*) from {table_name} where location_id=:location"),
+                            {"location": location}).scalar()
+        if exists == 0:
+            db.execute(text(f"""insert into {table_name}
+                (location_id, period_code, label, start_time, end_time, selected, metadata)
+                select :location, period_code, label, start_time, end_time, selected, metadata
+                from {table_name} where location_id is null"""), {"location": location})
     params = {
         "location_id": payload.get("location_id"),
         "period_code": payload.get("period_code"),
@@ -3026,6 +3063,11 @@ def list_filter_factors(db: Session) -> list[dict[str, Any]]:
                 row["config"] = json.loads(row["config"])
             except json.JSONDecodeError:
                 pass
+    location = selected_location(db)
+    if location is not None:
+        effective = {row["factor_code"]: row for row in rows if row.get("location_id") is None}
+        effective.update({row["factor_code"]: row for row in rows if row.get("location_id") == location})
+        return [{**row, "location_id": location} for row in effective.values()]
     return rows
 
 
@@ -3086,6 +3128,7 @@ def list_filter_country_code_checks(
     location_id: int | None = None,
     enabled_only: bool = False,
 ) -> list[dict[str, Any]]:
+    location_id = selected_location(db) or location_id
     table_name = _table("filter_country_code_check")
     where_clauses = []
     params: dict[str, Any] = {}
@@ -3545,6 +3588,7 @@ def list_pending_grouping_batches(db: Session, limit: int = 50) -> list[dict[str
                    manifest_url, manifest_object_key, result_payload, issue_reason, started_at, finished_at, created_at, updated_at
             from {table_name}
             where status = 'pending'
+            {location_clause(db)}
             order by window_start asc, id asc
             limit :limit
             """
@@ -3579,6 +3623,7 @@ def list_running_grouping_batches(db: Session) -> list[dict[str, Any]]:
                    manifest_url, manifest_object_key, result_payload, issue_reason, started_at, finished_at, created_at, updated_at
             from {table_name}
             where status in ('dispatching', 'running')
+            {location_clause(db)}
             order by started_at asc, id asc
             """
         )
@@ -3595,8 +3640,9 @@ def list_recent_grouping_batches(db: Session, limit: int = 50, *, offset: int = 
                    manifest_url, manifest_object_key, result_payload, issue_reason, started_at, finished_at, created_at, updated_at,
                    is_used_lock(concat('tds_theft_confidence_batch_', id)) is not null as confidence_running
             from {table_name}
-            where status in ('success', 'failed', 'issue', 'missed', 'avoid')
-            order by coalesce(finished_at, updated_at, created_at) desc, id desc
+            where 1 = 1
+            {location_clause(db)}
+            order by id desc
             limit :limit offset :offset
             """
         ),
@@ -3620,7 +3666,8 @@ def count_recent_grouping_batches(db: Session) -> int:
             f"""
             select count(*) as total
             from {table_name}
-            where status in ('success', 'failed', 'issue', 'missed', 'avoid')
+            where 1 = 1
+            {location_clause(db)}
             """
         )
     )
@@ -3916,6 +3963,16 @@ def _script_run_list_filters(
     return filters, params
 
 
+def _script_run_location_expression():
+    runs = _table("script_run")
+    return f"""coalesce(
+        (select scope_session.location_id from {_table('session')} scope_session where scope_session.id={runs}.session_id),
+        (select scope_trigger.location_id from {_table('trigger_event')} scope_trigger where scope_trigger.id={runs}.trigger_id),
+        case when json_valid({runs}.runner_payload)
+             then cast(nullif(json_unquote(json_extract({runs}.runner_payload, '$.location_id')), '') as unsigned) end
+    )"""
+
+
 def list_script_run_issues(db: Session, *, limit: int = 20, offset: int = 0) -> dict[str, Any]:
     table = _table("script_run")
     rows = _fetch_all_dicts(db.execute(text(f"""
@@ -3923,10 +3980,11 @@ def list_script_run_issues(db: Session, *, limit: int = 20, offset: int = 0) -> 
                status, started_at, finished_at, left(stderr_log, 1000) as issue_message
         from {table}
         where status='failed'
+        {location_clause(db, _script_run_location_expression())}
         order by started_at desc, id desc
         limit :limit offset :offset
     """), {"limit": max(1, min(limit, 100)), "offset": max(0, offset)}))
-    total = db.execute(text(f"select count(*) from {table} where status='failed'")).scalar()
+    total = db.execute(text(f"select count(*) from {table} where status='failed' {location_clause(db, _script_run_location_expression())}")).scalar()
     return {"items": rows, "total": int(total or 0)}
 
 
@@ -3946,6 +4004,8 @@ def list_script_runs(
         script_type=script_type,
         model_name=model_name,
     )
+    if selected_location(db):
+        filters.append(location_clause(db, _script_run_location_expression(), prefix='').strip())
     params["limit"] = limit
     params["offset"] = offset
     where_clause = f"where {' and '.join(filters)}" if filters else ""
@@ -3986,6 +4046,8 @@ def count_script_runs(
         script_type=script_type,
         model_name=model_name,
     )
+    if selected_location(db):
+        filters.append(location_clause(db, _script_run_location_expression(), prefix='').strip())
     where_clause = f"where {' and '.join(filters)}" if filters else ""
     result = db.execute(
         text(
@@ -4262,7 +4324,7 @@ def count_filter_confidence_results(
     status: str | None = None, receipt_number: str | None = None,
 ) -> int:
     confidence_table = _table("filter_confidence_result")
-    where_clauses: list[str] = []
+    where_clauses: list[str] = [location_clause(db, 'c.location_id', prefix='').strip()] if selected_location(db) else []
     params: dict[str, Any] = {}
     status_clause = _confidence_status_clause(db, status)
     if status_clause:
@@ -4308,7 +4370,7 @@ def list_filter_confidence_results(
     location_table = settings.location_table_name
     location_id_column = settings.location_id_column
     location_name_column = settings.location_name_column
-    where_clauses: list[str] = []
+    where_clauses: list[str] = [location_clause(db, 'c.location_id', prefix='').strip()] if selected_location(db) else []
     params: dict[str, Any] = {"limit": limit, "offset": max(0, offset)}
     status_clause = _confidence_status_clause(db, status)
     if status_clause:
@@ -4975,6 +5037,7 @@ def list_video_assets(db: Session, limit: int = 50) -> list[dict[str, Any]]:
             left join {trigger_table} te on te.id = va.trigger_id
             left join {session_video_asset_table} sva on sva.video_asset_id = va.id
             left join {session_table} s on s.id = sva.session_id
+            {location_clause(db, 'coalesce(te.location_id, s.location_id)', prefix='where')}
             group by va.id, va.trigger_id, va.section, va.sequence_no, va.video_url, va.file_path,
                      va.captured_start_time, va.captured_end_time, va.retrieved_at, va.analyzed_at, va.retention_until, va.status,
                      va.metadata, va.created_at, te.location_id
@@ -5478,7 +5541,7 @@ def list_sessions(
     location_name_column = settings.location_name_column
     has_grouping_id = _column_exists(db, session_table, "grouping_id")
     grouping_id_select = ", s.grouping_id" if has_grouping_id else ""
-    where_clauses = []
+    where_clauses = [location_clause(db, 's.location_id', prefix='').strip()] if selected_location(db) else []
     if session_id is not None:
         where_clauses.append("s.id = :session_id")
     if status is not None:
@@ -5528,6 +5591,8 @@ def list_sessions(
 def count_sessions(db: Session, *, status: str | None = None, review_needed: bool = False) -> int:
     session_table = _table("session")
     clauses = ["s.status = :status"] if status is not None else []
+    if selected_location(db):
+        clauses.append(location_clause(db, 's.location_id', prefix='').strip())
     if review_needed:
         clauses.append(_session_review_needed_clause())
     where_sql = "where " + " and ".join(clauses) if clauses else ""
@@ -5555,6 +5620,7 @@ def get_dashboard_session_stats(db: Session, *, month: str) -> dict[str, Any]:
             select location_id, count(*) as count
             from {session_table}
             where status = 'detected'
+            {location_clause(db)}
             group by location_id
             """
         )
@@ -5569,6 +5635,7 @@ def get_dashboard_session_stats(db: Session, *, month: str) -> dict[str, Any]:
             select status, count(*) as count
             from {session_table}
             where date_format(coalesce(updated_at, created_at), '%Y-%m') = :month
+            {location_clause(db)}
             group by status
             """
         ),
@@ -7542,6 +7609,7 @@ def get_current_month_script_run_cost_summary(db: Session) -> dict[str, Any]:
                    ) as other_total
             from cost_rows cr
             left join {location_table} l on l.{location_id_column} = cr.location_id
+            {location_clause(db, 'cr.location_id', prefix='where')}
             group by cr.cost_currency, cr.location_id, l.{location_name_column}
             order by cr.location_id is null, cr.location_id asc
             """

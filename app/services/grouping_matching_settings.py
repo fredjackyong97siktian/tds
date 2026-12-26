@@ -8,10 +8,11 @@ from .. import repositories
 
 SETTING_KEY = "grouping_matching_settings"
 SLIDE_ENABLED = False
+EXPAND_ENABLED = False
 
 
 def active_stages():
-    return ("adjacent", "sliding", "expand") if SLIDE_ENABLED else ("adjacent", "expand")
+    return ("adjacent",) + (("sliding",) if SLIDE_ENABLED else ()) + (("expand",) if EXPAND_ENABLED else ())
 
 
 class MatchingSettings(BaseModel):

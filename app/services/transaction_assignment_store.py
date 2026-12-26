@@ -6,6 +6,7 @@ import json
 from sqlalchemy import bindparam, text
 
 from .. import repositories
+from ..location_scope import clause
 
 @contextmanager
 def location_lock(db, location_id, *, wait_seconds=30):
@@ -42,12 +43,13 @@ def list_unresolved(db, *, limit=20):
                    json_unquote(json_extract(s.runner_payload, '$.batch_id'))))) is not null as confidence_running
         from (
             select * from {repositories._table('paid_transaction_assignment')}
-            where status='uncertain'
+            where (status='uncertain'
                or (status='error' and (
                    coalesce(json_unquote(json_extract(evidence, '$.retry_authorized')), 'false') in ('true', '1')
                    or json_unquote(json_extract(evidence, '$.retry.state'))
                        in ('queued', 'processing', 'retrieving_frames', 'calling_jev')
-               ))
+               )))
+            {clause(db)}
             order by updated_at desc, location_id, receipt_number limit :limit
         ) a
         left join {repositories._table('script_run')} s on s.id = coalesce(

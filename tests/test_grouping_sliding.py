@@ -103,7 +103,7 @@ class PlanningTests(unittest.TestCase):
                 MatchingSettings(**kwargs)
 
     def test_estimate_excludes_slide_and_accounts_for_expand(self):
-        with patch.object(grouping_matching_settings, "load", return_value=MatchingSettings()):
+        with patch.object(grouping_matching_settings, "load", return_value=MatchingSettings()), patch.object(grouping_matching_settings, "EXPAND_ENABLED", True):
             result = grouping_estimate.estimate_inputs(Mock(), [[trigger(1), trigger(2)]])
         self.assertFalse(result["direct_enabled"])
         self.assertEqual(result["sliding_batches_estimate"], 0)
@@ -309,6 +309,12 @@ class ResolutionTests(unittest.TestCase):
 
 
 class PipelineTests(unittest.TestCase):
+    def setUp(self):
+        # Keep recovery tests exercising the retained implementation for re-enabling.
+        patcher = patch.object(grouping_matching_settings, "EXPAND_ENABLED", True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def run_pipeline(self, rows, *, result_for=None, batch_payload=None):
         stack = ExitStack()
         self.addCleanup(stack.close)
@@ -350,6 +356,15 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result["unknown"], [2, 3])
         self.assertEqual(set(result["diagnostics"]["stages"]), {"adjacent", "expand"})
         self.assertFalse(result["diagnostics"]["sliding_enabled"])
+
+    def test_paused_expand_runs_adjacent_only_and_keeps_unresolved(self):
+        with patch.object(grouping_matching_settings, "EXPAND_ENABLED", False):
+            result, bodies = self.run_pipeline([trigger(1, identity=True), trigger(2), trigger(3)])
+        self.assertEqual(set(result["diagnostics"]["stages"]), {"adjacent"})
+        self.assertFalse(result["diagnostics"]["expand_enabled"])
+        self.assertEqual(result["open_entries"], [1])
+        self.assertEqual(result["unknown"], [2, 3])
+        self.assertTrue(all("candidate_1" in question["criteria"] for body in bodies for question in body["questions"].values()))
         self.assertTrue(all(body["model"].startswith("typesafe/jev") for body in bodies))
 
     def test_end_to_end_missing_signal_forms_verified_visit(self):

@@ -82,6 +82,22 @@ class ExpandPlanningTests(unittest.TestCase):
 
 
 class ExpandExecutionTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(expand.grouping_matching_settings, "EXPAND_ENABLED", True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_pause_returns_before_planning_creating_runs_or_api_calls(self):
+        with patch.object(expand.grouping_matching_settings, "EXPAND_ENABLED", False), \
+             patch.object(expand, "plan") as plan, patch.object(workflow, "_create_gemini_script_run") as create:
+            groups, audit, notes = expand.run(Mock(), batch_id=9, location_id=2,
+                triggers=[trigger(1, identity=True), trigger(2)], groups=[], window_end=END)
+        self.assertEqual(groups, [])
+        self.assertEqual(audit["status"], "paused")
+        self.assertEqual(audit["planned_attempts"], 0)
+        plan.assert_not_called()
+        create.assert_not_called()
+
     def run_expand(self, matches=None, error=False):
         self.calls = {}
         rows = [trigger(1, 21, 0, True), trigger(2, 21, 2, True), trigger(3, 21, 3), trigger(4, 21, 4), trigger(5, 21, 5)]

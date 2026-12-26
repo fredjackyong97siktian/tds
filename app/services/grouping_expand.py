@@ -3,7 +3,7 @@
 from datetime import timedelta
 
 from .. import repositories
-from . import jev_pipeline
+from . import jev_pipeline, grouping_matching_settings
 
 SETTING_KEY = "grouping_expand_duration_minutes"
 DEFAULT_MINUTES = 20
@@ -49,6 +49,8 @@ def plan(triggers, groups, *, window_end, minutes, excluded_ids=()):
 def run(db, *, batch_id, location_id, triggers, groups, window_end, excluded_ids=()):
     from . import workflow_service as workflow
 
+    if not grouping_matching_settings.EXPAND_ENABLED:
+        return [], {"status": "paused", "planned_attempts": 0, "attempts": [], "matched_groups": []}, []
     minutes = duration_minutes(db)
     non_customer_ids = repositories.list_confirmed_non_customer_trigger_ids(
         db, [int(row["trigger_id"]) for row in triggers])

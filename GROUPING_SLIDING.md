@@ -6,7 +6,7 @@ The default grouping architecture is now:
 
 ```text
 existing trigger selection / retrieval gating / cached non-customer exclusions
-  -> Batched Adjacent -> Bidirectional Expand
+  -> Batched Adjacent only (Slide and Expand paused)
   -> existing membership persistence -> existing Confidence Analysis worker
 ```
 
@@ -14,6 +14,12 @@ Pipeline Settings > Grouping Architecture stores one validated JSON document in
 `app_setting.grouping_matching_settings`. All grouping stages use its Jev model,
 independent of legacy grouping-provider, carry, presence and Detection Analysis
 settings. There is no automatic fallback to MiMo or to forced matches.
+
+`SLIDE_ENABLED` and `EXPAND_ENABLED` in `grouping_matching_settings.py` are
+currently false. Paused stages are omitted from new runs, rerun options and API
+estimates; legacy Expand also returns before planning or creating a Script Run.
+Historical results are unchanged. The implementations/settings remain available
+for re-enabling; new unresolved triggers remain available for later grouping.
 
 Defaults: 36 images/request, six triggers, two-trigger Sliding overlap, 30-minute
 Sliding batch span and maximum visit duration, two neighbours on either side for
@@ -43,7 +49,7 @@ component is turned into a group. Smaller/time-limited windows reduce overlap so
 the planner always advances. A cached pair is not purchased again at an overlapping
 window or in Expand.
 
-Expand uses the original eligible timeline, not the compacted unresolved list.
+Expand is temporarily paused. When re-enabled, it uses the original eligible timeline, not the compacted unresolved list.
 Only triggers without an accepted group initiate checks against the previous two and next
 two triggers, including already-grouped and identity-bearing triggers. Matching
 always uses chronological entry-before-exit order. Pair durations and period end
@@ -143,7 +149,8 @@ applied. The new pipeline refuses to run without `membership_key`; it never chan
 the schema on startup. No additional schema migration is required. Deploy API,
 grouping worker and dashboard together.
 
-Reruns offer Adjacent -> Expand or Expand only. Slide reruns are temporarily rejected.
+The default pipeline offers Adjacent-only reruns. Slide and Expand reruns are
+temporarily rejected. When Expand is re-enabled, its reruns seed from Adjacent.
 Earlier-stage groups/coverage are retained from versioned checkpoints. Changed
 frames/settings or legacy checkpoints require restarting at Adjacent. Legacy
 `direct` client input is also rejected while Slide is disabled. Expand reruns seed

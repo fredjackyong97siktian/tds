@@ -119,6 +119,8 @@ def list_issues(db, *, limit=10, offset=0):
     where = f"""({lifecycle} = 'failed'
         or ({lifecycle} = 'success' and {decision} = 'insufficient_evidence')
         or ({lifecycle} in ('queued','running') and {retrying}))"""
+    from ..location_scope import clause
+    where += clause(db)
     total = int(db.execute(text(f"select count(*) from {table} where {where}")).scalar() or 0)
     rows = db.execute(text(f"""select id as session_id, location_id, {analysis} as analysis,
         greatest(coalesce(json_unquote(json_extract({analysis},'$.queued_at')),''),
