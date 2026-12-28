@@ -446,6 +446,7 @@ class TriggerFrameAssetListItem(BaseModel):
     phone_entry_id: int | None = None
     credit_card_entry_id: int | None = None
     trigger_source: str | None = None
+    is_whitelisted: bool = False
     created_at: datetime
     updated_at: datetime
     frames: list[TriggerFrameItem] = Field(default_factory=list)

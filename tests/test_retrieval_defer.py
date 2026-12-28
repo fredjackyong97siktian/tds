@@ -8,6 +8,25 @@ from app.workers import video_retrieval_worker as worker
 
 
 class RetrievalDeferralTests(unittest.TestCase):
+    def test_frame_queue_includes_whitelisted_triggers(self):
+        db = Mock()
+        db.execute.return_value.mappings.return_value.all.return_value = []
+        repositories.list_pending_trigger_frame_asset_retrievals(db)
+        sql, params = db.execute.call_args.args
+        self.assertNotIn("whitelist", str(sql))
+        self.assertNotIn("trigger_event", str(sql))
+        self.assertIn("fa.status = 'not_retrieved'", str(sql))
+        self.assertEqual(params["max_attempts"], repositories.MAX_FRAME_RETRIEVAL_ATTEMPTS)
+
+    def test_frame_list_exposes_whitelist_badge_for_either_whitelist_marker(self):
+        db = Mock()
+        db.execute.return_value.mappings.return_value.all.return_value = []
+        repositories.list_trigger_frame_assets(db)
+        sql = str(db.execute.call_args.args[0])
+        self.assertIn("coalesce(te.whitelist_hit, 0) = 1", sql)
+        self.assertIn("coalesce(te.status, '') = 'whitelisted'", sql)
+        self.assertIn("as is_whitelisted", sql)
+
     def test_crashed_frame_is_failed_without_overwriting_completed_or_deferred_assets(self):
         db = Mock()
         repositories.fail_running_frame_retrieval(db, 11345, "Capture crashed")

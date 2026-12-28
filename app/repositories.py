@@ -1689,7 +1689,8 @@ def list_trigger_frame_assets(
         text(
             f"""
             select fa.id, fa.trigger_id, fa.location_id, fa.start_time, fa.end_time, fa.status, fa.error,
-                   fa.created_at, fa.updated_at, te.phone_entry_id, te.credit_card_entry_id, te.trigger_source
+                   fa.created_at, fa.updated_at, te.phone_entry_id, te.credit_card_entry_id, te.trigger_source,
+                   (coalesce(te.whitelist_hit, 0) = 1 or coalesce(te.status, '') = 'whitelisted') as is_whitelisted
             from {frame_asset_table} fa
             left join {trigger_table} te on te.id = fa.trigger_id
             where {where_sql}
@@ -2031,17 +2032,14 @@ MAX_FRAME_RETRIEVAL_ATTEMPTS = 2
 
 def list_pending_trigger_frame_asset_retrievals(db: Session, limit: int = 50) -> list[dict[str, Any]]:
     frame_asset_table = _table("trigger_frame_asset")
-    trigger_table = _table("trigger_event")
     result = db.execute(
         text(
             f"""
             select fa.id, fa.trigger_id, fa.location_id, fa.start_time, fa.end_time, fa.status, fa.error,
                    fa.created_at, fa.updated_at
             from {frame_asset_table} fa
-            left join {trigger_table} te on te.id = fa.trigger_id
             where fa.status = 'not_retrieved'
               and fa.retry_count < :max_attempts
-              and (te.id is null or (te.whitelist_hit = 0 and te.status <> 'whitelisted'))
             order by fa.start_time asc, fa.id asc
             limit :limit
             """
