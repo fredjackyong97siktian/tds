@@ -17,7 +17,7 @@ def active_stages():
 
 class MatchingSettings(BaseModel):
     architecture: Literal["sliding", "legacy"] = "sliding"
-    model: str = Field(default="typesafe/jev-1.14", pattern=r"^typesafe/jev-[A-Za-z0-9._-]+$")
+    model: str = Field(default="typesafe/jev-1.16", pattern=r"^typesafe/jev-[A-Za-z0-9._-]+$")
     max_images: int = Field(default=36, ge=12, le=90, strict=True)
     max_triggers: int = Field(default=6, ge=2, le=15, strict=True)
     overlap: int = Field(default=2, ge=0, le=14, strict=True)

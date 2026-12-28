@@ -98,6 +98,14 @@ class PlanningTests(unittest.TestCase):
             self.assertEqual(compare.pair_job(*window)["ids"], [1, 2])
 
     def test_settings_validation(self):
+        self.assertEqual(MatchingSettings().model, "typesafe/jev-1.16")
+        with patch.object(grouping_matching_settings.repositories, "get_app_setting", return_value=None):
+            self.assertEqual(grouping_matching_settings.load(Mock()).model, "typesafe/jev-1.16")
+        with patch.object(grouping_matching_settings.repositories, "get_app_setting",
+                          return_value='{"model":"typesafe/jev-1.14","max_images":24}'):
+            saved = grouping_matching_settings.load(Mock())
+        self.assertEqual(saved.model, "typesafe/jev-1.14")
+        self.assertEqual(saved.max_images, 24)
         for kwargs in ({"overlap": 6}, {"max_images": 0}, {"visit_minutes": 0}, {"model": "xiaomi/mimo"}):
             with self.assertRaises(ValidationError):
                 MatchingSettings(**kwargs)
