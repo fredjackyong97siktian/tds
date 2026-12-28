@@ -6,6 +6,29 @@ from app.routers import filtering, frames
 
 
 class ConfidenceStatusFilterTests(unittest.TestCase):
+    def test_customer_history_resolves_entry_ids_before_identity_lookup(self):
+        for identity_type, entry_column, source, display in (
+            ("phone", "phone_entry_id", "qrentry", "participantId"),
+            ("card", "credit_card_entry_id", "entrylogs", "fingerprint"),
+        ):
+            with self.subTest(identity_type=identity_type):
+                sql = repositories._confidence_customer_clause(identity_type)
+                self.assertIn("from json_table", sql)
+                self.assertIn("'$.entry_trigger_ids[*]'", sql)
+                self.assertIn("customer_trigger.id = customer_entry.trigger_id", sql)
+                self.assertIn(f"join {source} customer_source", sql)
+                self.assertIn(f"customer_trigger.{entry_column} = customer_source.id", sql)
+                self.assertIn(f"cast(customer_source.{display} as binary) = cast(:customer_value as binary)", sql)
+                self.assertNotIn("json_contains(c.factor_payload, cast(customer_trigger.id", sql)
+
+    def test_customer_history_keeps_legacy_entry_fallback_and_deleted_exclusion(self):
+        sql = repositories._confidence_customer_clause("card")
+        self.assertIn("json_extract(c.factor_payload, '$.entry_trigger_ids') is null", sql)
+        self.assertIn("customer_item.batch_id = c.batch_id", sql)
+        self.assertIn("cast(customer_item.group_key as binary) = cast(c.group_key as binary)", sql)
+        self.assertIn("customer_item.role = 'entry'", sql)
+        self.assertIn("customer_item.status <> 'deleted'", sql)
+
     def test_detected_is_scoped_to_group_and_latest_session(self):
         with patch.object(repositories, "_column_exists", return_value=True):
             clause = repositories._confidence_status_clause(Mock(), "detected")

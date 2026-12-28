@@ -4271,29 +4271,33 @@ def _confidence_customer_clause(identity_type: str) -> str:
         raise ValueError("Unsupported customer identity type.")
     source = _confidence_customer_source(identity_type)
     entry_column = "phone_entry_id" if identity_type == "phone" else "credit_card_entry_id"
-    return f"""
+    # Resolve the group's entry IDs first so each identity lookup uses primary
+    # keys, rather than scanning the identity source for every confidence row.
+    return f"""(
         exists (
             select 1
-            from {_table('trigger_event')} customer_trigger
-            join {source['table_name']} customer_source
+            from json_table(coalesce(c.factor_payload, json_object()), '$.entry_trigger_ids[*]'
+                columns (trigger_id bigint path '$' null on error)) customer_entry
+            straight_join {_table('trigger_event')} customer_trigger
+              on customer_trigger.id = customer_entry.trigger_id
+            straight_join {source['table_name']} customer_source
               on customer_trigger.{entry_column} = customer_source.{source['id_column']}
             where cast(customer_source.{source['display_column']} as binary) = cast(:customer_value as binary)
-              and (
-                  json_contains(c.factor_payload, cast(customer_trigger.id as char), '$.entry_trigger_ids')
-                  or (
-                      json_extract(c.factor_payload, '$.entry_trigger_ids') is null
-                      and exists (
-                          select 1 from {_table('filter_grouping_item')} customer_item
-                          where customer_item.batch_id = c.batch_id
-                            and cast(customer_item.group_key as binary) = cast(c.group_key as binary)
-                            and customer_item.trigger_id = customer_trigger.id
-                            and customer_item.role = 'entry'
-                            and customer_item.status <> 'deleted'
-                      )
-                  )
-              )
         )
-    """
+        or (
+            json_extract(c.factor_payload, '$.entry_trigger_ids') is null
+            and exists (
+                select 1 from {_table('filter_grouping_item')} customer_item
+                join {_table('trigger_event')} customer_trigger on customer_trigger.id = customer_item.trigger_id
+                join {source['table_name']} customer_source
+                  on customer_trigger.{entry_column} = customer_source.{source['id_column']}
+                where customer_item.batch_id = c.batch_id
+                  and cast(customer_item.group_key as binary) = cast(c.group_key as binary)
+                  and customer_item.role = 'entry' and customer_item.status <> 'deleted'
+                  and cast(customer_source.{source['display_column']} as binary) = cast(:customer_value as binary)
+            )
+        )
+    )"""
 
 
 def _confidence_status_clause(db: Session, status: str | None) -> str | None:
