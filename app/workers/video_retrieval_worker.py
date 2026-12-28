@@ -111,6 +111,7 @@ class VideoRetrievalWorker:
                 logger.info("Retrieval deferred/interrupted; %s_id=%s location_id=%s recovery recorded (see child job log)",
                             job.asset_kind, job.asset_id, job.location_id)
             else:
+                self._record_frame_failure(job, f"Frame retrieval process exited with code {exit_code}.")
                 logger.error(
                     "Retrieval job process exited non-zero for %s_id=%s location_id=%s exit_code=%s",
                     job.asset_kind,
@@ -124,6 +125,15 @@ class VideoRetrievalWorker:
         with self._lock:
             for running_key in finished_ids:
                 self._running.pop(running_key, None)
+
+    def _record_frame_failure(self, job: RunningJob, error: str) -> None:
+        if job.asset_kind != "frame":
+            return
+        db = TransactionalSessionLocal()
+        try:
+            repositories.fail_running_frame_retrieval(db, job.asset_id, error)
+        finally:
+            db.close()
 
     def _kill_stale_jobs(self) -> None:
         now = time.monotonic()
@@ -142,6 +152,7 @@ class VideoRetrievalWorker:
             )
             job.process.kill()
             job.process.wait()
+            self._record_frame_failure(job, f"Frame retrieval timed out after {self._stale_seconds} seconds.")
             with self._lock:
                 self._running.pop(running_key, None)
 

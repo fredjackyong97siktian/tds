@@ -2171,6 +2171,22 @@ def requeue_interrupted_retrieval(db: Session, *, kind: str, asset_id: int) -> N
     db.commit()
 
 
+def fail_running_frame_retrieval(db: Session, frame_asset_id: int, error: str) -> None:
+    # Preserve completed captures and deliberate busy-slot deferrals.
+    db.execute(text(f"""
+        update {_table('trigger_frame_asset')}
+        set status = 'issue', error = :error, updated_at = now()
+        where id = :frame_asset_id and status = 'retrieving'
+    """), {"frame_asset_id": frame_asset_id, "error": error})
+    db.execute(text(f"""
+        update {_table('script_run')}
+        set status = 'failed', finished_at = now(), stderr_log = :error
+        where status = 'running' and script_name = 'retrieve_video'
+          and cast(json_unquote(json_extract(runner_payload, '$.frame_asset_id')) as unsigned) = :frame_asset_id
+    """), {"frame_asset_id": frame_asset_id, "error": error})
+    db.commit()
+
+
 def update_trigger_frame_asset_status(
     db: Session,
     frame_asset_id: int,

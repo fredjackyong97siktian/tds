@@ -4,9 +4,43 @@ from unittest.mock import Mock, patch
 
 from app import repositories
 from app.workers import run_retrieval_job as runner
+from app.workers import video_retrieval_worker as worker
 
 
 class RetrievalDeferralTests(unittest.TestCase):
+    def test_crashed_frame_is_failed_without_overwriting_completed_or_deferred_assets(self):
+        db = Mock()
+        repositories.fail_running_frame_retrieval(db, 11345, "Capture crashed")
+        sql, params = db.execute.call_args_list[0].args
+        self.assertIn("status = 'issue'", str(sql))
+        self.assertIn("status = 'retrieving'", str(sql))
+        self.assertEqual(params, {"frame_asset_id": 11345, "error": "Capture crashed"})
+        self.assertIn("status = 'failed'", str(db.execute.call_args_list[1].args[0]))
+        db.commit.assert_called_once()
+
+    def test_worker_records_nonzero_frame_exit_but_not_busy_deferral(self):
+        for exit_code in (1, -9, runner.DEFERRED_EXIT_CODE, 0):
+            with self.subTest(exit_code=exit_code):
+                instance = worker.VideoRetrievalWorker()
+                job = worker.RunningJob(Mock(), 2, 11345, "frame")
+                job.process.poll.return_value = exit_code
+                instance._running["frame:11345"] = job
+                with patch.object(instance, "_record_frame_failure") as fail:
+                    instance._reap_finished_jobs()
+                self.assertEqual(fail.call_count, int(exit_code in (1, -9)))
+                self.assertEqual(instance._running, {})
+
+    def test_timed_out_frame_is_marked_failed(self):
+        instance = worker.VideoRetrievalWorker()
+        job = worker.RunningJob(Mock(), 2, 11345, "frame", started_at=0)
+        instance._running["frame:11345"] = job
+        with patch.object(worker.time, "monotonic", return_value=instance._stale_seconds + 1), \
+             patch.object(instance, "_record_frame_failure") as fail:
+            instance._kill_stale_jobs()
+        fail.assert_called_once()
+        job.process.kill.assert_called_once()
+        self.assertEqual(instance._running, {})
+
     def test_deferral_returns_only_claimed_frame_to_queue_and_refunds_attempt(self):
         db = Mock()
         repositories.defer_retrieval_for_busy_slot(db, kind="frame", asset_id=11345)
