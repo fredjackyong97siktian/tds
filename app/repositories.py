@@ -3645,8 +3645,25 @@ def list_running_grouping_batches(db: Session) -> list[dict[str, Any]]:
     return _fetch_all_dicts(result)
 
 
-def list_recent_grouping_batches(db: Session, limit: int = 50, *, offset: int = 0) -> list[dict[str, Any]]:
+def _grouping_result_time_filters(start_time: datetime | None, end_time: datetime | None) -> tuple[str, dict[str, Any]]:
+    if any(value is not None and value.tzinfo is not None for value in (start_time, end_time)):
+        raise ValueError("Use store-local datetime without a timezone offset.")
+    if start_time is not None and end_time is not None and start_time >= end_time:
+        raise ValueError("End datetime must be later than start datetime.")
+    clauses, params = [], {}
+    if start_time is not None:
+        clauses.append("and window_end > :filter_start_time")
+        params["filter_start_time"] = start_time
+    if end_time is not None:
+        clauses.append("and window_start < :filter_end_time")
+        params["filter_end_time"] = end_time
+    return "\n".join(clauses), params
+
+
+def list_recent_grouping_batches(db: Session, limit: int = 50, *, offset: int = 0,
+                                start_time: datetime | None = None, end_time: datetime | None = None) -> list[dict[str, Any]]:
     table_name = _table("filter_grouping_batch")
+    time_sql, time_params = _grouping_result_time_filters(start_time, end_time)
     result = db.execute(
         text(
             f"""
@@ -3656,11 +3673,12 @@ def list_recent_grouping_batches(db: Session, limit: int = 50, *, offset: int = 
             from {table_name}
             where 1 = 1
             {location_clause(db)}
+            {time_sql}
             order by id desc
             limit :limit offset :offset
             """
         ),
-        {"limit": limit, "offset": max(0, offset)},
+        {"limit": limit, "offset": max(0, offset), **time_params},
     )
     rows = _fetch_all_dicts(result)
     for row in rows:
@@ -3673,8 +3691,10 @@ def list_recent_grouping_batches(db: Session, limit: int = 50, *, offset: int = 
     return rows
 
 
-def count_recent_grouping_batches(db: Session) -> int:
+def count_recent_grouping_batches(db: Session, *, start_time: datetime | None = None,
+                                 end_time: datetime | None = None) -> int:
     table_name = _table("filter_grouping_batch")
+    time_sql, time_params = _grouping_result_time_filters(start_time, end_time)
     result = db.execute(
         text(
             f"""
@@ -3682,8 +3702,10 @@ def count_recent_grouping_batches(db: Session) -> int:
             from {table_name}
             where 1 = 1
             {location_clause(db)}
+            {time_sql}
             """
-        )
+        ),
+        time_params,
     )
     row = result.mappings().first()
     return int((row or {}).get("total") or 0)

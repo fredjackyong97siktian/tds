@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -175,20 +176,31 @@ def delete_country_code_check(rule_id: int, db: Session = Depends(get_transactio
 def list_grouping_batches(
     recent_limit: int = 20,
     recent_offset: int = 0,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
     db: Session = Depends(get_transaction_db),
 ) -> dict[str, Any]:
+    try:
+        repositories._grouping_result_time_filters(start_time, end_time)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {
         "pending": repositories.list_pending_grouping_batches(db, limit=200),
         "running": repositories.list_running_grouping_batches(db),
         "recent": repositories.list_recent_grouping_batches(
-            db, limit=max(1, min(recent_limit, 200)), offset=max(0, recent_offset)
+            db, limit=max(1, min(recent_limit, 200)), offset=max(0, recent_offset),
+            start_time=start_time, end_time=end_time,
         ),
     }
 
 
 @router.get("/grouping-batches/recent/count")
-def count_recent_grouping_batches(db: Session = Depends(get_transaction_db)) -> dict[str, int]:
-    return {"total": repositories.count_recent_grouping_batches(db)}
+def count_recent_grouping_batches(db: Session = Depends(get_transaction_db),
+                                 start_time: datetime | None = None, end_time: datetime | None = None) -> dict[str, int]:
+    try:
+        return {"total": repositories.count_recent_grouping_batches(db, start_time=start_time, end_time=end_time)}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.get("/grouping-batches/{batch_id}")
