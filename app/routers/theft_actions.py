@@ -1,11 +1,13 @@
 import logging
+from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ..db import get_transaction_db
 from ..services import workflow_service
+from .. import repositories
 
 
 router = APIRouter(prefix="/api/v1/sessions/{session_id}/theft-action", tags=["theft-actions"])
@@ -13,9 +15,16 @@ logger = logging.getLogger("tds.theft_actions_router")
 
 
 class TheftActionLineItem(BaseModel):
-    name: str
-    price: float
-    quantity: int = 1
+    name: str = Field(min_length=1, max_length=300)
+    barcode: str | None = Field(default=None, max_length=100)
+    price: float = Field(ge=0, allow_inf_nan=False)
+    quantity: int = Field(default=1, ge=1, le=10000)
+
+
+class TheftWorksheetRequest(BaseModel):
+    line_items: list[TheftActionLineItem] = Field(min_length=1, max_length=100)
+    apply_surcharge: bool = False
+    apply_flat_fee: bool = False
 
 
 class TheftActionChargeRequest(BaseModel):
@@ -40,6 +49,30 @@ def get_worksheet(session_id: int, db: Session = Depends(get_transaction_db)) ->
 def get_fallback_phone(session_id: int, db: Session = Depends(get_transaction_db)) -> dict:
     phone_number = workflow_service.resolve_theft_action_fallback_phone(db, session_id)
     return {"session_id": session_id, "phone_number": phone_number}
+
+
+@router.put("/worksheet")
+def save_worksheet(session_id: int, payload: TheftWorksheetRequest, db: Session = Depends(get_transaction_db)) -> dict:
+    try:
+        if not repositories.get_session(db, session_id).get("id"):
+            raise ValueError(f"Session {session_id} was not found.")
+        worksheet = {**payload.model_dump(), "saved_at": datetime.now(timezone.utc).isoformat()}
+        if any(not item.name.strip() for item in payload.line_items):
+            raise HTTPException(status_code=422, detail="Item names cannot be blank.")
+        repositories.save_theft_worksheet(db, session_id, worksheet)
+        return {"status": "saved", "worksheet": worksheet, "charged": False}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/products")
+def search_products(session_id: int, q: str = Query(min_length=2, max_length=100), db: Session = Depends(get_transaction_db)) -> dict:
+    try:
+        if len(q.strip()) < 2:
+            raise HTTPException(status_code=422, detail="Enter at least two characters.")
+        return {"items": repositories.search_theft_worksheet_items(db, session_id, q.strip()), "source": "recorded_pos_items"}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.post("/charge")

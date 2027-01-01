@@ -63,7 +63,7 @@ def list_source_options(
     db: Session = Depends(get_transaction_db),
 ) -> list[WhitelistSourceOption]:
     try:
-        rows = repositories.list_whitelist_source_options(db, method, search=search, limit=limit)
+        rows = repositories.list_whitelist_source_options(db, method, search=search, limit=limit, for_status_update=True)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return [WhitelistSourceOption(**row) for row in rows]

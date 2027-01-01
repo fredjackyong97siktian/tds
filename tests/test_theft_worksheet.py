@@ -1,0 +1,83 @@
+import json
+import unittest
+from unittest.mock import Mock, patch
+
+from pydantic import ValidationError
+
+from app import repositories
+from app.routers.theft_actions import TheftActionLineItem, TheftWorksheetRequest, save_worksheet
+from app.services import workflow_service as workflow
+
+
+class TheftWorksheetTests(unittest.TestCase):
+    def test_paid_sen_becomes_ringgit_and_saved_items_are_loaded(self):
+        saved = {"line_items": [{"name": "Bottle", "barcode": "123", "price": 2.5, "quantity": 1}]}
+        with patch.object(workflow, "_get_session_entry_identity", return_value=("credit_card", 12)), \
+             patch.object(repositories, "get_credit_card_entry_identity", return_value={"fingerprint": "test-fingerprint"}), \
+             patch.object(repositories, "get_session", return_value={"result_summary": {"theft_worksheet": saved}}), \
+             patch.object(repositories, "list_theft_actions_for_session", return_value=[]), \
+             patch.object(repositories, "has_successful_theft_action", return_value=False), \
+             patch.object(repositories, "get_transaction_total_amount", return_value=750):
+            result = workflow.get_theft_action_worksheet(Mock(), 2115)
+        self.assertEqual(result["paid_total_amount"], 7.5)
+        self.assertEqual(result["identity"]["fingerprint"], "test-fingerprint")
+        self.assertEqual(result["saved_worksheet"], saved)
+
+    def test_save_persists_without_stripe_or_whatsapp(self):
+        payload = TheftWorksheetRequest(line_items=[{"name": "Bottle", "price": 7.5, "quantity": 2}])
+        with patch.object(repositories, "get_session", return_value={"id": 2115}), \
+             patch.object(repositories, "save_theft_worksheet") as save, \
+             patch.object(workflow, "_stripe_post") as stripe, \
+             patch.object(workflow, "trigger_theft_action_whatsapp") as whatsapp:
+            result = save_worksheet(2115, payload, Mock())
+        self.assertEqual(result["status"], "saved")
+        self.assertFalse(result["charged"])
+        self.assertEqual(save.call_args.args[2]["line_items"][0]["price"], 7.5)
+        stripe.assert_not_called()
+        whatsapp.assert_not_called()
+
+    def test_only_worksheet_json_path_is_written(self):
+        db = Mock()
+        repositories.save_theft_worksheet(db, 2115, {"line_items": []})
+        sql, params = db.execute.call_args.args
+        self.assertIn("json_set", str(sql))
+        self.assertIn("$.theft_worksheet", str(sql))
+        self.assertNotIn("status=", str(sql))
+        self.assertEqual(json.loads(params["worksheet"]), {"line_items": []})
+        db.commit.assert_called_once()
+
+    def test_explicit_charge_records_sen_but_action_audit_keeps_ringgit(self):
+        with patch.object(repositories, "has_successful_theft_action", return_value=False), \
+             patch.object(workflow, "_get_session_entry_identity", return_value=("credit_card", 12)), \
+             patch.object(repositories, "get_credit_card_entry_identity", return_value={
+                 "payment_method_id": "pm_test", "customer_stripe_id": "cus_test"}), \
+             patch.object(repositories, "create_theft_action", return_value={"id": 1}) as action, \
+             patch.object(workflow, "_stripe_post", return_value={"status": "succeeded", "id": "pi_test"}) as stripe, \
+             patch.object(repositories, "create_transaction", return_value=2) as transaction, \
+             patch.object(repositories, "update_theft_action", return_value={"status": "success"}):
+            workflow.trigger_theft_action_charge(Mock(), session_id=2115,
+                line_items=[{"name": "Bottle", "price": 7.5, "quantity": 1}])
+        self.assertEqual(action.call_args.args[1]["amount"], 7.5)
+        self.assertEqual(stripe.call_args.args[1]["amount"], 750)
+        self.assertEqual(transaction.call_args.args[2]["total_amount"], 750)
+
+    def test_invalid_prices_or_quantities_are_rejected(self):
+        for values in ({"price": -1}, {"price": float("nan")}, {"quantity": 0}, {"quantity": 1.5}, {"name": ""}):
+            with self.subTest(values=values), self.assertRaises(ValidationError):
+                TheftActionLineItem(**{"name": "Bottle", "price": 7.5, "quantity": 1, **values})
+
+    def test_lookup_scopes_store_and_binds_search_instead_of_sql_interpolation(self):
+        db = Mock()
+        rows = Mock()
+        rows.mappings.return_value.all.return_value = [
+            {"name": "Bottle", "barcode": "123", "price": 750},
+            {"name": "Bottle", "barcode": "123", "price": 800},
+        ]
+        db.execute.side_effect = [[("name",), ("barcode",), ("price",)], rows]
+        with patch.object(repositories, "get_session", return_value={"id": 2115, "location_id": 2}):
+            result = repositories.search_theft_worksheet_items(db, 2115, "123")
+        sql, params = db.execute.call_args.args
+        self.assertIn(":location_id", str(sql))
+        self.assertEqual(params["location_id"], 2)
+        self.assertEqual(params["exact"], "123")
+        self.assertEqual(result, [{"name": "Bottle", "barcode": "123", "price": 7.5}])

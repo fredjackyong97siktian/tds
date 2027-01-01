@@ -1211,14 +1211,18 @@ def list_whitelist_source_options(
     *,
     search: str | None = None,
     limit: int = 200,
+    for_status_update: bool = False,
 ) -> list[dict[str, Any]]:
     method = _validate_whitelist_method(method)
     source = _whitelist_source_config(method)
+    # Access-control updates address the source row's ID, which need not
+    # be the identity value used by whitelist records.
+    option_value_column = source["id_column"] if for_status_update else source["value_column"]
     search_value = f"%{search.strip()}%" if search and search.strip() else None
     result = db.execute(
         text(
             f"""
-            select cast({source["value_column"]} as char) as value,
+            select cast({option_value_column} as char) as value,
                    cast({source["label_column"]} as char) as label,
                    case
                        when {source["display_column"]} = {source["label_column"]} then null
@@ -1227,7 +1231,7 @@ def list_whitelist_source_options(
                    upper(cast(status as char)) as status,
                    :method as method
             from {source["table_name"]}
-            where {source["value_column"]} is not null
+            where {option_value_column} is not null
               and (
                   :search_value is null
                   or cast({source["value_column"]} as char) like :search_value
@@ -5748,6 +5752,48 @@ def get_transaction_total_amount(db: Session, session_id: int) -> float:
     )
     row = _fetch_one_dict(result)
     return float(row["transaction_total_amount"] or 0)
+
+
+def save_theft_worksheet(db: Session, session_id: int, worksheet: Mapping[str, Any]) -> None:
+    # Update only this JSON path so detection/worker state is not overwritten.
+    db.execute(text(f"""update {_table('session')}
+        set result_summary=json_set(coalesce(result_summary,json_object()),
+            '$.theft_worksheet', json_extract(:worksheet, '$'))
+        where id=:session_id"""),
+        {"session_id": session_id, "worksheet": _json_dumps(worksheet)})
+    db.commit()
+
+
+def search_theft_worksheet_items(db: Session, session_id: int, query: str) -> list[dict[str, Any]]:
+    session = get_session(db, session_id)
+    table_name = settings.paid_transaction_detail_table_name
+    columns = {row[0] for row in db.execute(text("""select column_name from information_schema.columns
+        where table_schema=:schema and table_name=:table"""),
+        {"schema": PAID_TRANSACTION_DATABASE, "table": table_name})}
+    barcode = next((name for name in ("barcode", "barCode", "ean", "sku") if name in columns), None)
+    price = next((name for name in ("price", "unitPrice", "sellingPrice") if name in columns), None)
+    name = _quote_identifier(settings.paid_transaction_detail_item_name_column)
+    barcode_expr = f"d.{_quote_identifier(barcode)}" if barcode else "null"
+    price_expr = f"d.{_quote_identifier(price)}" if price else "null"
+    # Reuse observed POS products, scoped to this store, not an invented catalog schema.
+    rows = db.execute(text(f"""select d.{name} as name, {barcode_expr} as barcode,
+            {price_expr} as price
+        from {_qualified_paid_table(table_name)} d
+        join {_qualified_paid_table(settings.paid_transaction_table_name)} t
+          on t.{_quote_identifier(settings.paid_transaction_receipt_column)}=
+             d.{_quote_identifier(settings.paid_transaction_detail_transaction_id_column)}
+        where t.{_quote_identifier(settings.paid_transaction_location_id_column)}=:location_id
+          and (d.{name} like :query or {barcode_expr}=:exact)
+        order by t.{_quote_identifier(PAID_TRANSACTION_TIME_COLUMN)} desc
+        limit 100"""), {"location_id": session["location_id"], "query": f"%{query}%", "exact": query})
+    products = {}
+    for row in _fetch_all_dicts(rows):
+        key = (row.get("barcode"), row.get("name"))
+        if key not in products:
+            products[key] = {**row, "price": float(row["price"]) / 100 if row.get("price") is not None else None}
+        if len(products) == 20:
+            break
+    return list(products.values())
 
 
 def delete_session_transactions(db: Session, session_id: int) -> None:

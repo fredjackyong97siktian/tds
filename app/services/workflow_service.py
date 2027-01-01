@@ -9943,6 +9943,9 @@ def get_theft_action_worksheet(db: Session, session_id: int) -> dict[str, Any]:
     elif identity_type == "phone" and entry_id is not None:
         phone_identity = repositories.get_phone_entry_identity(db, entry_id)
         identity_detail["phone_number"] = (phone_identity or {}).get("phone_number")
+    summary = repositories.get_session(db, session_id).get("result_summary") or {}
+    if isinstance(summary, str):
+        summary = json.loads(summary)
     return {
         "session_id": session_id,
         "identity": identity_detail,
@@ -9953,7 +9956,8 @@ def get_theft_action_worksheet(db: Session, session_id: int) -> dict[str, Any]:
         "already_messaged": repositories.has_successful_theft_action(
             db, session_id=session_id, action_type="whatsapp_message"
         ),
-        "paid_total_amount": repositories.get_transaction_total_amount(db, session_id),
+        "paid_total_amount": repositories.get_transaction_total_amount(db, session_id) / 100,
+        "saved_worksheet": summary.get("theft_worksheet"),
     }
 
 
@@ -10061,7 +10065,7 @@ def trigger_theft_action_charge(
             "receipt_number": f"theft_recovery_{theft_action_id}",
             "transaction_time": datetime.now(UTC),
             "total_items": sum(int(item.get("quantity") or 1) for item in line_items),
-            "total_amount": amount,
+            "total_amount": int(round(amount * 100)),
             "raw_payload": {
                 "status": "paid",
                 "source": "theft_action_stripe_charge",

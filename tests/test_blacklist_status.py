@@ -10,6 +10,26 @@ from app.schemas import UpdateEntryStatusRequest
 
 
 class BlacklistStatusTests(unittest.TestCase):
+    def test_blacklist_options_use_row_id_when_whitelist_uses_fingerprint_value(self):
+        source = {"table_name": "fingerprint", "id_column": "id", "value_column": "fingerprint",
+                  "label_column": "fingerprint", "display_column": "fingerprint"}
+        for for_status_update, expected in ((True, "id"), (False, "fingerprint")):
+            with self.subTest(for_status_update=for_status_update):
+                db = Mock()
+                db.execute.return_value.mappings.return_value.all.return_value = []
+                with patch.object(repositories, "_whitelist_source_config", return_value=source):
+                    repositories.list_whitelist_source_options(db, "entrylogs", search="example",
+                        for_status_update=for_status_update)
+                sql, params = db.execute.call_args.args
+                self.assertIn(f"select cast({expected} as char) as value", str(sql))
+                self.assertIn(f"where {expected} is not null", str(sql))
+                self.assertEqual(params["search_value"], "%example%")
+
+    def test_blacklist_route_requests_status_ids_not_whitelist_values(self):
+        with patch.object(repositories, "list_whitelist_source_options", return_value=[]) as options:
+            blacklist.list_source_options(method="entrylogs", search="example", limit=20, db=Mock())
+        self.assertTrue(options.call_args.kwargs["for_status_update"])
+
     def test_block_and_unblock_are_read_back_before_commit(self):
         for status in ("ACCESS", "BLOCKED", "DEMANDING"):
             db = Mock()
