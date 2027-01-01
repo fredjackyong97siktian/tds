@@ -4,6 +4,8 @@ import os
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from fastapi.encoders import jsonable_encoder
+
 from ..config import settings
 from . import detection_settings, jev_pipeline
 
@@ -81,7 +83,9 @@ def build_request(context, frames, model_name):
         item = {key: frame[key] for key in ("role", "sample_time", "playback_offset_seconds", "camera_clock") if key in frame}
         item.update(index=index, image={"type": "image_url", "image_url": {"url": frame["image_url"]}})
         prepared.append(item)
-    return {"model": model, "state": {"context": _context(context), "frames": prepared}, "questions": QUESTIONS}
+    # Evidence read from MySQL can contain native datetime/date and Decimal
+    # values. Normalize the entire payload without changing timezone values.
+    return jsonable_encoder({"model": model, "state": {"context": _context(context), "frames": prepared}, "questions": QUESTIONS})
 
 
 def call_jev(context, frames, *, model_name, on_response=None):

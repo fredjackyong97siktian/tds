@@ -1,5 +1,7 @@
 from contextlib import nullcontext
 from copy import deepcopy
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 import io
 import json
 import unittest
@@ -39,6 +41,42 @@ class DetectionJevTests(unittest.TestCase):
         self.assertNotIn("must-not-send", json.dumps(body))
         self.assertNotIn("min_confidence", json.dumps(body))
         self.assertEqual(context, source)
+
+    def test_native_timestamps_dates_and_decimals_are_json_safe_without_timezone_changes(self):
+        local = datetime(2027, 1, 2, 10, 30, tzinfo=timezone(timedelta(hours=8)))
+        utc = datetime(2027, 1, 2, 2, 30, tzinfo=timezone.utc)
+        naive = datetime(2027, 1, 2, 10, 30)
+        frames = [{**self.frames[0], "sample_time": naive}, {**self.frames[6], "playback_offset_seconds": Decimal("1.25")}]
+        context = {"transactions": [{"status": "paid", "transaction_time": local, "initiated_at": utc,
+                                     "payment_attempt_at": date(2027, 1, 2), "total_amount": Decimal("10.50"), "total_items": Decimal("3"),
+                                     "details": [{"item_name": "Chips", "quantity": Decimal("3"), "price": Decimal("3.50")}]}],
+                   "kiosk_videos": [{"captured_start_time": naive, "captured_end_time": local, "playback_duration_seconds": Decimal("52.24")}]}
+        body = json.loads(json.dumps(detection_jev.build_request(context, frames, "typesafe/jev-1.16"), allow_nan=False))
+        transaction = body["state"]["context"]["transactions"][0]
+        self.assertEqual(transaction["transaction_time"], "2027-01-02T10:30:00+08:00")
+        self.assertEqual(transaction["initiated_at"], "2027-01-02T02:30:00+00:00")
+        self.assertEqual(transaction["payment_attempt_at"], "2027-01-02")
+        self.assertEqual(transaction["total_amount"], 10.5)
+        self.assertEqual(transaction["total_items"], 3)
+        self.assertEqual(transaction["details"][0]["price"], 3.5)
+        self.assertEqual(body["state"]["frames"][0]["sample_time"], "2027-01-02T10:30:00")
+        self.assertEqual(body["state"]["frames"][1]["playback_offset_seconds"], 1.25)
+        self.assertEqual(context["transactions"][0]["transaction_time"], local)
+
+    def test_transport_sends_native_camera_timestamps_as_json_strings(self):
+        raw = answer()
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=None)
+        response.read.return_value = json.dumps(raw).encode()
+        camera_time = datetime(2027, 1, 2, 10)
+        context = {"kiosk_videos": [{"captured_start_time": camera_time, "captured_end_time": camera_time + timedelta(minutes=2)}]}
+        with patch.object(detection_jev.settings, "openrouter_api_key", "fixture-key"), \
+             patch.object(detection_jev, "urlopen", return_value=response) as request:
+            detection_jev.call_jev(context, self.frames, model_name="typesafe/jev-1.16")
+        sent = json.loads(request.call_args.args[0].data)
+        self.assertEqual(sent["state"]["context"]["kiosk_videos"][0]["captured_start_time"], "2027-01-02T10:00:00")
+        request.assert_called_once()
 
     def test_invalid_evidence_never_calls_provider(self):
         for frames in ([], self.frames * 2, [{"role": "entry", "image_url": "https://external/image"}],
