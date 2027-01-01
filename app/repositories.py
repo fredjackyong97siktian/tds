@@ -5764,36 +5764,39 @@ def save_theft_worksheet(db: Session, session_id: int, worksheet: Mapping[str, A
     db.commit()
 
 
-def search_theft_worksheet_items(db: Session, session_id: int, query: str) -> list[dict[str, Any]]:
-    session = get_session(db, session_id)
-    table_name = settings.paid_transaction_detail_table_name
-    columns = {row[0] for row in db.execute(text("""select column_name from information_schema.columns
+def _theft_product_columns(db: Session, table_name: str) -> dict[str, str]:
+    return {str(row[0]).lower(): str(row[0]) for row in db.execute(text("""select column_name from information_schema.columns
         where table_schema=:schema and table_name=:table"""),
         {"schema": PAID_TRANSACTION_DATABASE, "table": table_name})}
-    barcode = next((name for name in ("barcode", "barCode", "ean", "sku") if name in columns), None)
-    price = next((name for name in ("price", "unitPrice", "sellingPrice") if name in columns), None)
-    name = _quote_identifier(settings.paid_transaction_detail_item_name_column)
-    barcode_expr = f"d.{_quote_identifier(barcode)}" if barcode else "null"
-    price_expr = f"d.{_quote_identifier(price)}" if price else "null"
-    # Reuse observed POS products, scoped to this store, not an invented catalog schema.
-    rows = db.execute(text(f"""select d.{name} as name, {barcode_expr} as barcode,
-            {price_expr} as price
-        from {_qualified_paid_table(table_name)} d
-        join {_qualified_paid_table(settings.paid_transaction_table_name)} t
-          on t.{_quote_identifier(settings.paid_transaction_receipt_column)}=
-             d.{_quote_identifier(settings.paid_transaction_detail_transaction_id_column)}
-        where t.{_quote_identifier(settings.paid_transaction_location_id_column)}=:location_id
-          and (d.{name} like :query or {barcode_expr}=:exact)
-        order by t.{_quote_identifier(PAID_TRANSACTION_TIME_COLUMN)} desc
-        limit 100"""), {"location_id": session["location_id"], "query": f"%{query}%", "exact": query})
-    products = {}
-    for row in _fetch_all_dicts(rows):
-        key = (row.get("barcode"), row.get("name"))
-        if key not in products:
-            products[key] = {**row, "price": float(row["price"]) / 100 if row.get("price") is not None else None}
-        if len(products) == 20:
-            break
-    return list(products.values())
+
+
+def _theft_product_column(columns: Mapping[str, str], *names: str) -> str | None:
+    return next((columns[name.lower()] for name in names if name.lower() in columns), None)
+
+
+def search_theft_worksheet_items(db: Session, session_id: int, query: str) -> list[dict[str, Any]]:
+    session = get_session(db, session_id)
+    if not session.get("id"):
+        raise ValueError(f"Session {session_id} was not found.")
+    parameters = {"query": f"%{query}%", "exact": query}
+    # Catalog lookup does not require a previous sale or any assumed POS fields.
+    catalog_columns = _theft_product_columns(db, "product")
+    catalog_barcode = _theft_product_column(catalog_columns, "EAN", "barcode")
+    catalog_names = [catalog_columns[key] for key in ("display name", "product name", "name") if key in catalog_columns]
+    if not catalog_barcode or not catalog_names:
+        raise RuntimeError("Product catalog requires EAN and product-name columns. Check SELECT access to sesamedb.product.")
+    name_expr = "coalesce(" + ", ".join(
+        f"nullif(trim(p.{_quote_identifier(name)}), '')" for name in catalog_names
+    ) + ", '')"
+    barcode_expr = f"cast(p.{_quote_identifier(catalog_barcode)} as char)"
+    name_search = " or ".join(f"p.{_quote_identifier(name)} like :query" for name in catalog_names)
+    rows = db.execute(text(f"""select distinct {name_expr} as name, {barcode_expr} as barcode
+        from {_qualified_paid_table('product')} p
+        where p.{_quote_identifier(catalog_barcode)} is not null
+          and ({barcode_expr}=:exact or {name_search})
+        order by name, barcode limit 20"""), parameters)
+    # Catalog pricing units are not assumed; staff confirm a price manually.
+    return [{**row, "price": None} for row in _fetch_all_dicts(rows)]
 
 
 def delete_session_transactions(db: Session, session_id: int) -> None:

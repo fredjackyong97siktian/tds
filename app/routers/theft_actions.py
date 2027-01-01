@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from ..db import get_transaction_db
@@ -70,9 +71,26 @@ def search_products(session_id: int, q: str = Query(min_length=2, max_length=100
     try:
         if len(q.strip()) < 2:
             raise HTTPException(status_code=422, detail="Enter at least two characters.")
-        return {"items": repositories.search_theft_worksheet_items(db, session_id, q.strip()), "source": "recorded_pos_items"}
+        return {"items": repositories.search_theft_worksheet_items(db, session_id, q.strip()), "source": "product"}
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SQLAlchemyError as exc:
+        db.rollback()
+        args = getattr(getattr(exc, "orig", None), "args", ())
+        code = args[0] if args and isinstance(args[0], int) else None
+        logger.exception("Theft product search failed: session_id=%s database_code=%s", session_id, code)
+        if code in {1142, 1143, 1227}:
+            message = "Product search database permission denied. Check SELECT access to sesamedb.product."
+        elif code in {1054, 1146, 1267}:
+            message = "Product search database schema mismatch. Check the product table columns in the API logs."
+        elif code in {1205, 1213, 2003, 2006, 2013}:
+            message = "Product search database is busy or disconnected. Please retry shortly."
+        else:
+            message = "Product search database query failed. Check the API logs; manual item entry remains available."
+        raise HTTPException(status_code=503, detail=f"{message} (MySQL {code if code is not None else 'unknown'})") from exc
+    except RuntimeError as exc:
+        logger.exception("Theft product search configuration failed: session_id=%s", session_id)
+        raise HTTPException(status_code=503, detail="Product catalog unavailable. Check SELECT access to sesamedb.product and its EAN/product-name columns. You can still enter items manually.") from exc
 
 
 @router.post("/charge")

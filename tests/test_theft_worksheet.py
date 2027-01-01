@@ -1,11 +1,13 @@
 import json
 import unittest
 from unittest.mock import Mock, patch
+from fastapi import HTTPException
+from sqlalchemy.exc import OperationalError
 
 from pydantic import ValidationError
 
 from app import repositories
-from app.routers.theft_actions import TheftActionLineItem, TheftWorksheetRequest, save_worksheet
+from app.routers.theft_actions import TheftActionLineItem, TheftWorksheetRequest, save_worksheet, search_products
 from app.services import workflow_service as workflow
 
 
@@ -66,18 +68,57 @@ class TheftWorksheetTests(unittest.TestCase):
             with self.subTest(values=values), self.assertRaises(ValidationError):
                 TheftActionLineItem(**{"name": "Bottle", "price": 7.5, "quantity": 1, **values})
 
-    def test_lookup_scopes_store_and_binds_search_instead_of_sql_interpolation(self):
+    def test_lookup_binds_ean_and_reads_only_product(self):
         db = Mock()
         rows = Mock()
         rows.mappings.return_value.all.return_value = [
-            {"name": "Bottle", "barcode": "123", "price": 750},
-            {"name": "Bottle", "barcode": "123", "price": 800},
+            {"name": "Bottle", "barcode": "123"},
         ]
-        db.execute.side_effect = [[("name",), ("barcode",), ("price",)], rows]
-        with patch.object(repositories, "get_session", return_value={"id": 2115, "location_id": 2}):
+        db.execute.return_value = rows
+        with patch.object(repositories, "get_session", return_value={"id": 2115, "location_id": 2}), \
+             patch.object(repositories, "_theft_product_columns", return_value={"ean": "EAN", "name": "name"}):
             result = repositories.search_theft_worksheet_items(db, 2115, "123")
         sql, params = db.execute.call_args.args
-        self.assertIn(":location_id", str(sql))
-        self.assertEqual(params["location_id"], 2)
+        self.assertIn("`sesamedb`.`product`", str(sql))
+        self.assertNotIn("transaction", str(sql).lower())
         self.assertEqual(params["exact"], "123")
-        self.assertEqual(result, [{"name": "Bottle", "barcode": "123", "price": 7.5}])
+        self.assertEqual(result, [{"name": "Bottle", "barcode": "123", "price": None}])
+
+    def test_catalog_search_uses_actual_name_columns_and_needs_no_pos_join(self):
+        db = Mock()
+        db.execute.return_value.mappings.return_value.all.return_value = [
+            {"name": "Monster Energy", "barcode": "123"}]
+        with patch.object(repositories, "get_session", return_value={"id": 2115, "location_id": 2}), \
+             patch.object(repositories, "_theft_product_columns", return_value={
+                 "ean": "EAN", "display name": "Display Name", "product name": "Product Name"}):
+            result = repositories.search_theft_worksheet_items(db, 2115, "Monster")
+        sql, params = db.execute.call_args.args
+        self.assertIn("`sesamedb`.`product`", str(sql))
+        self.assertIn("`Display Name`", str(sql))
+        self.assertIn("`Product Name`", str(sql))
+        self.assertNotIn("join", str(sql).lower())
+        self.assertEqual(params["query"], "%Monster%")
+        self.assertEqual(result, [{"name": "Monster Energy", "barcode": "123", "price": None}])
+
+    def test_missing_catalog_never_falls_back_to_transaction_history(self):
+        db = Mock()
+        with patch.object(repositories, "get_session", return_value={"id": 2115, "location_id": 2}), \
+             patch.object(repositories, "_theft_product_columns", return_value={}) as columns:
+            with self.assertRaisesRegex(RuntimeError, "sesamedb.product"):
+                repositories.search_theft_worksheet_items(db, 2115, "123")
+        columns.assert_called_once_with(db, "product")
+        db.execute.assert_not_called()
+
+    def test_product_database_errors_are_actionable_without_leaking_sql(self):
+        for code in (1054, 1142, 1267, 2013):
+            with self.subTest(code=code):
+                error = OperationalError("secret SQL", {}, Exception(code, "secret details"))
+                db = Mock()
+                with patch.object(repositories, "search_theft_worksheet_items", side_effect=error), \
+                     patch("app.routers.theft_actions.logger.exception"):
+                    with self.assertRaises(HTTPException) as caught:
+                        search_products(2115, q="Monster", db=db)
+                self.assertEqual(caught.exception.status_code, 503)
+                self.assertIn(str(code), caught.exception.detail)
+                self.assertNotIn("secret", caught.exception.detail)
+                db.rollback.assert_called_once()
