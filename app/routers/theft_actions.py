@@ -46,6 +46,18 @@ def get_worksheet(session_id: int, db: Session = Depends(get_transaction_db)) ->
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@router.get("/access")
+def get_access(session_id: int, db: Session = Depends(get_transaction_db)) -> dict:
+    try:
+        return workflow_service.get_theft_action_access(db, session_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Theft card access lookup failed: session_id=%s", session_id)
+        raise HTTPException(status_code=503, detail="Could not read card access status. Check database SELECT access to the fingerprint table and the API logs.") from exc
+
+
 @router.get("/fallback-phone")
 def get_fallback_phone(session_id: int, db: Session = Depends(get_transaction_db)) -> dict:
     phone_number = workflow_service.resolve_theft_action_fallback_phone(db, session_id)

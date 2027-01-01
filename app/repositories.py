@@ -1167,6 +1167,21 @@ def list_blocked_entries(db: Session) -> list[dict[str, Any]]:
     return rows
 
 
+def get_card_access_status(db: Session, fingerprint: str) -> dict[str, Any] | None:
+    source = _whitelist_source_config("entrylogs")
+    rows = _fetch_all_dicts(db.execute(text(f"""
+        select cast({source['id_column']} as char) as entry_id,
+               cast({source['display_column']} as char) as display_value,
+               upper(cast(status as char)) as status
+        from {source['table_name']}
+        where cast({source['display_column']} as binary)=cast(:fingerprint as binary)
+        limit 2
+    """), {"fingerprint": fingerprint}))
+    if len(rows) > 1:
+        raise ValueError("Multiple access-control records match this fingerprint. Resolve the duplicate records before changing access.")
+    return {**rows[0], "method": "entrylogs"} if rows else None
+
+
 def update_entry_status(db: Session, *, method: str, entry_id: str, status_value: str) -> dict[str, Any]:
     method = _validate_whitelist_method(method)
     normalized_status = _validate_block_status(method, status_value)

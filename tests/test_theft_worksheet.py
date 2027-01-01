@@ -12,6 +12,43 @@ from app.services import workflow_service as workflow
 
 
 class TheftWorksheetTests(unittest.TestCase):
+    def test_access_status_matches_fingerprint_value_and_returns_access_row_id(self):
+        db = Mock()
+        db.execute.return_value.mappings.return_value.all.return_value = [
+            {"entry_id": "7", "display_value": "example-fingerprint", "status": "BLOCKED"}]
+        result = repositories.get_card_access_status(db, "example-fingerprint")
+        sql, params = db.execute.call_args.args
+        self.assertIn("from fingerprint", str(sql))
+        self.assertIn("cast(fingerprint as binary)", str(sql))
+        self.assertEqual(params, {"fingerprint": "example-fingerprint"})
+        self.assertEqual(result["entry_id"], "7")
+        self.assertEqual(result["method"], "entrylogs")
+        db.commit.assert_not_called()
+
+    def test_duplicate_fingerprints_disable_actions_instead_of_picking_a_row(self):
+        db = Mock()
+        db.execute.return_value.mappings.return_value.all.return_value = [{"entry_id": "7"}, {"entry_id": "8"}]
+        with self.assertRaisesRegex(ValueError, "Multiple access-control records"):
+            repositories.get_card_access_status(db, "example-fingerprint")
+
+    def test_session_access_uses_entrylog_identity_but_access_control_id(self):
+        with patch.object(workflow, "_get_session_entry_identity", return_value=("credit_card", 456)), \
+             patch.object(repositories, "get_credit_card_entry_identity", return_value={"fingerprint": "example-fingerprint"}) as entry, \
+             patch.object(repositories, "get_card_access_status", return_value={"entry_id": "7", "status": "ACCESS"}) as access:
+            result = workflow.get_theft_action_access(Mock(), 2115)
+        self.assertEqual(entry.call_args.args[1], 456)
+        self.assertEqual(access.call_args.args[1], "example-fingerprint")
+        self.assertEqual(result["entry_id"], "7")
+
+    def test_missing_access_record_is_not_created_and_has_no_action_id(self):
+        with patch.object(workflow, "_get_session_entry_identity", return_value=("credit_card", 456)), \
+             patch.object(repositories, "get_credit_card_entry_identity", return_value={"fingerprint": "example-fingerprint"}), \
+             patch.object(repositories, "get_card_access_status", return_value=None):
+            result = workflow.get_theft_action_access(Mock(), 2115)
+        self.assertIsNone(result["entry_id"])
+        self.assertIsNone(result["status"])
+        self.assertIn("No fingerprint access-control record", result["message"])
+
     def test_card_identity_resolves_entrylog_not_access_control_row(self):
         db = Mock()
         db.execute.return_value.mappings.return_value.first.return_value = {

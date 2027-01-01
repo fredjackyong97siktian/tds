@@ -9924,6 +9924,20 @@ def _get_session_entry_identity(db: Session, session_id: int) -> tuple[str | Non
     return None, None
 
 
+def get_theft_action_access(db: Session, session_id: int) -> dict[str, Any]:
+    identity_type, entry_id = _get_session_entry_identity(db, session_id)
+    if identity_type != "credit_card" or entry_id is None:
+        return {"entry_id": None, "status": None, "message": "This visit has no credit-card entry."}
+    identity = repositories.get_credit_card_entry_identity(db, entry_id) or {}
+    fingerprint = identity.get("fingerprint")
+    if not fingerprint:
+        return {"entry_id": None, "status": None, "message": "No fingerprint was recorded for this entry."}
+    access = repositories.get_card_access_status(db, str(fingerprint))
+    if not access:
+        return {"entry_id": None, "status": None, "message": "No fingerprint access-control record was found."}
+    return access
+
+
 def get_theft_action_worksheet(db: Session, session_id: int) -> dict[str, Any]:
     """What the dashboard's Theft Action panel needs to render: this
     session's identity type/masked detail, its existing theft_action
