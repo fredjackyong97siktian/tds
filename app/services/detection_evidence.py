@@ -24,10 +24,9 @@ from PIL import Image
 from .. import repositories
 from ..config import settings
 from . import workflow_service as workflow
-from .detection_settings import DEFAULT_MODEL
 
 FRAME_BUDGET = 40
-MODEL = DEFAULT_MODEL
+MODEL = "xiaomi/mimo-v2.6-flash"
 BUILD_SECONDS = 180
 DOWNLOAD_SECONDS = 20
 DECODE_SECONDS = 8
@@ -382,7 +381,7 @@ def build_evidence(db, session, confidence_row, workdir: Path) -> tuple[dict, li
     return context, frames
 
 
-def call_mimo(context, frames, on_chunk=None, *, model_name=DEFAULT_MODEL) -> dict:
+def call_mimo(context, frames, on_chunk=None, *, model_name=MODEL) -> dict:
     """One streamed request; callback(raw_chunk: dict) runs before aggregation.
 
     Return the OpenRouter envelope with merged choices/message and usage intact.

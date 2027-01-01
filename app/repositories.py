@@ -1174,34 +1174,34 @@ def update_entry_status(db: Session, *, method: str, entry_id: str, status_value
     if not entry_id:
         raise ValueError("Entry ID is required.")
     source = _whitelist_source_config(method)
-    result = db.execute(
-        text(
-            f"""
-            update {source["table_name"]}
-            set status = :status
-            where cast({source["id_column"]} as char) = :entry_id
-            """
-        ),
-        {"status": normalized_status, "entry_id": entry_id},
-    )
-    db.commit()
-    if not result.rowcount:
-        raise ValueError("Entry not found.")
-    row = db.execute(
-        text(
-            f"""
-            select cast({source["id_column"]} as char) as entry_id,
-                   cast({source["display_column"]} as char) as display_value,
-                   upper(cast(status as char)) as status
-            from {source["table_name"]}
-            where cast({source["id_column"]} as char) = :entry_id
-            limit 1
-            """
-        ),
-        {"entry_id": entry_id},
-    ).mappings().first()
-    if not row:
-        raise ValueError("Entry not found after update.")
+    try:
+        db.execute(
+            text(f"""
+                update {source["table_name"]} set status = :status
+                where cast({source["id_column"]} as char) = :entry_id
+            """),
+            {"status": normalized_status, "entry_id": entry_id},
+        )
+        # Drivers can report zero changed rows for an already-applied status.
+        # Read back before committing; do not report failure after a saved update.
+        row = db.execute(
+            text(f"""
+                select cast({source["id_column"]} as char) as entry_id,
+                       cast({source["display_column"]} as char) as display_value,
+                       upper(cast(status as char)) as status
+                from {source["table_name"]}
+                where cast({source["id_column"]} as char) = :entry_id limit 1
+            """),
+            {"entry_id": entry_id},
+        ).mappings().first()
+        if not row:
+            raise ValueError("Entry not found.")
+        if row["status"] != normalized_status:
+            raise ValueError("The database did not retain the requested status. Refresh before retrying.")
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return {**dict(row), "method": method}
 
 
@@ -1674,6 +1674,7 @@ def list_trigger_frame_assets(
     status: str | None = None, trigger_id: int | None = None,
     trigger_id_min: int | None = None, trigger_id_max: int | None = None,
     offset: int = 0, order: str = "newest",
+    trigger_ids: list[int] | None = None,
 ) -> list[dict[str, Any]]:
     orders = {"newest": "fa.created_at desc, fa.id desc",
               "trigger_asc": "fa.trigger_id asc, fa.id asc",
@@ -1684,6 +1685,11 @@ def list_trigger_frame_assets(
     where_sql, params = _trigger_frame_asset_filters(
         location_id=selected_location(db) or location_id, start_time=start_time, end_time=end_time, status=status,
         trigger_id=trigger_id, trigger_id_min=trigger_id_min, trigger_id_max=trigger_id_max)
+    if trigger_ids is not None:
+        if not trigger_ids:
+            return []
+        where_sql += " and fa.trigger_id in :trigger_ids"
+        params["trigger_ids"] = sorted(set(trigger_ids))
     params.update(limit=limit, offset=max(0, offset))
     result = db.execute(
         text(
@@ -1698,7 +1704,7 @@ def list_trigger_frame_assets(
             limit :limit
             offset :offset
             """
-        ),
+        ).bindparams(*([bindparam("trigger_ids", expanding=True)] if trigger_ids is not None else [])),
         params,
     )
     assets = _fetch_all_dicts(result)

@@ -220,6 +220,32 @@ class DetectionRunTests(unittest.TestCase):
         self.assertEqual(self.create.call_args.kwargs["runner_payload"]["previous_script_run_id"], 10)
         self.assertEqual(result["script_run_id"], 11)
 
+    def test_jev_run_uses_decisions_adapter_and_new_run_without_chat_or_saved_answer_reuse(self):
+        from app.services import detection_jev
+        from test_detection_jev import answer as jev_answer
+        self.model.return_value = "typesafe/jev-1.16"
+        self.analysis.update(script_run_id=10, new_attempt_requested=True, decision="reasonable")
+        response = jev_answer("suspicious")
+        with patch.object(detection_jev, "call_jev", return_value=response) as api:
+            result = detection.run_session(self.db, 7)
+        self.saved.assert_not_called()
+        self.api.assert_not_called()
+        api.assert_called_once()
+        self.assertEqual(api.call_args.kwargs["model_name"], "typesafe/jev-1.16")
+        self.assertEqual(result["decision"], "suspicious")
+        self.assertEqual(result["script_run_id"], 11)
+        self.assertEqual(self.create.call_args.kwargs["runner_payload"]["previous_script_run_id"], 10)
+        self.persist.assert_called_once_with(self.db, 11, response, complete=True)
+
+    def test_run_pointer_is_cleared_before_creating_the_new_attempt(self):
+        self.analysis.update(script_run_id=10, new_attempt_requested=True)
+        snapshots = []
+        self.save.side_effect = lambda _db, _id, data, **_kwargs: snapshots.append(dict(data))
+        detection.run_session(self.db, 7)
+        running = next(item for item in snapshots if item["status"] == "running")
+        self.assertIsNone(running["script_run_id"])
+        self.assertEqual(running["previous_script_run_id"], 10)
+
     def test_lost_worker_never_automatically_repays(self):
         self.analysis.update(status="running", script_run_id=10)
         result = detection.run_session(self.db, 7)

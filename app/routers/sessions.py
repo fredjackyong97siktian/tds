@@ -4,6 +4,7 @@ import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ..db import VectorSessionLocal, get_transaction_db
@@ -250,11 +251,17 @@ def list_session_customers(session_id: int, db: Session = Depends(get_transactio
     return [SessionCustomerResponse(**row) for row in rows]
 
 
+class DetectionRetryRequest(BaseModel):
+    new_attempt: bool = Field(default=False, strict=True)
+
+
 @router.post("/{session_id}/detection-analysis/retry")
-def retry_detection_analysis(session_id: int, db: Session = Depends(get_transaction_db)) -> dict:
+def retry_detection_analysis(session_id: int, db: Session = Depends(get_transaction_db),
+                             payload: DetectionRetryRequest | None = None) -> dict:
     from ..services import detection_analysis
     try:
-        return detection_analysis.retry(db, session_id)
+        result = detection_analysis.retry(db, session_id, new_attempt=bool(payload and payload.new_attempt))
+        return {**result, "worker_paused": repositories.is_worker_paused(db, "entrance_analysis")}
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 

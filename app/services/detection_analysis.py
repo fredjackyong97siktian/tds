@@ -62,7 +62,7 @@ def queue_for_confidence(db, session_id, row):
     return analysis
 
 
-def retry(db, session_id):
+def retry(db, session_id, *, new_attempt=False):
     with session_lock(db, session_id) as acquired:
         if not acquired:
             raise ValueError("Detection Analysis is running; wait for it to finish.")
@@ -72,11 +72,13 @@ def retry(db, session_id):
             raise ValueError("This session has no queued Detection Analysis. Older sessions are not automatically backfilled.")
         if analysis.get("status") in {"queued", "running"}:
             return analysis
-        if analysis.get("status") == "success" and analysis.get("decision") != "insufficient_evidence":
+        if not new_attempt and analysis.get("status") == "success" and analysis.get("decision") != "insufficient_evidence":
             raise ValueError("Detection Analysis has already completed. No duplicate paid request was queued.")
         analysis = {**analysis, "status": "queued", "queued_at": now(), "retry_requested": True,
-                    "new_attempt_requested": analysis.get("status") == "success"}
+                    "new_attempt_requested": bool(new_attempt or analysis.get("status") == "success"),
+                    "model": current_model(db)}
         analysis.pop("error", None)
+        analysis.pop("message", None)
         save(db, session_id, analysis, session_status="pending")
         return analysis
 
@@ -140,6 +142,9 @@ def worker_activity(db):
 
 
 def parse_decision(response):
+    if isinstance(response.get("answers"), dict):
+        from . import detection_jev
+        return detection_jev.parse_decision(response)
     if response.get("error"):
         raise ValueError("MiMo returned a provider error, not a completed detection decision.")
     choices = response.get("choices") or []
@@ -232,7 +237,7 @@ def _saved_response(db, run_id):
 def _apply(db, session_id, analysis, response):
     result = parse_decision(response)
     analysis = {**analysis, **result, "status": "success", "completed_at": now(),
-                "model": response.get("model") or MODEL, "cost_amount": _cost(response),
+                "model": response.get("model") or analysis.get("model") or MODEL, "cost_amount": _cost(response),
                 "cost_currency": "USD", "cost_source": "openrouter_actual"}
     analysis.pop("error", None)
     analysis.pop("new_attempt_requested", None)
@@ -295,7 +300,12 @@ def run_session(db, session_id):
                 return analysis
             if not payload.get("media_retrieval", {}).get("links"):
                 raise ValueError("Detection evidence has not been attached to this confidence result.")
+            parent_run = previous_run or analysis.get("previous_script_run_id")
             analysis.update(status="running", started_at=now(), attempt=int(analysis.get("attempt", 0)) + 1)
+            # A crash before the new run is linked must not recover the previous
+            # attempt's answer as if it answered this explicitly requested retry.
+            analysis["previous_script_run_id"] = parent_run
+            analysis["script_run_id"] = None
             analysis.pop("message", None)
             analysis.pop("new_attempt_requested", None)
             save(db, session_id, analysis, session_status="pending")
@@ -305,7 +315,7 @@ def run_session(db, session_id):
                 model_name=selected_model,
                 runner_payload={"confidence_result_id": row["id"], "batch_id": row["batch_id"], "group_key": row["group_key"],
                                 "location_id": row["location_id"], "analysis_type": "detection_analysis", "requested_model": selected_model,
-                                "attempt": analysis["attempt"], "previous_script_run_id": previous_run},
+                                "attempt": analysis["attempt"], "previous_script_run_id": parent_run},
                 command="[redacted]", status="running")
             analysis["script_run_id"] = run_id
             save(db, session_id, analysis)
@@ -332,7 +342,16 @@ def run_session(db, session_id):
                     {"id": run_id, "count": len(frames), "context": json.dumps(context, default=str),
                      "frames": json.dumps(snapshots, default=str), "started": now()})
                 db.commit()
-                response = detection_evidence.call_mimo(context, frames, on_chunk=capture, model_name=selected_model)
+                from . import detection_jev
+                if detection_jev.is_jev_model(selected_model):
+                    db.execute(text(f"""update {repositories._table('script_run')}
+                        set runner_payload=json_set(runner_payload, '$.typed_questions', json_extract(:questions,'$'))
+                        where id=:id"""), {"id": run_id, "questions": json.dumps(detection_jev.QUESTIONS)})
+                    db.commit()
+                    response = detection_jev.call_jev(context, frames, model_name=selected_model,
+                        on_response=lambda raw: _persist_response(db, run_id, raw, complete=True))
+                else:
+                    response = detection_evidence.call_mimo(context, frames, on_chunk=capture, model_name=selected_model)
             _persist_response(db, run_id, response, complete=True)
             result = _apply(db, session_id, analysis, response)
             repositories.finish_script_run(db, run_id, status="success",

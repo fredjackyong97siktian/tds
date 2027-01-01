@@ -9,9 +9,10 @@ from app.services import detection_analysis, detection_settings
 
 
 class DetectionSettingsTests(unittest.TestCase):
-    def test_missing_setting_defaults_to_mimo(self):
+    def test_missing_setting_defaults_to_openrouter_jev(self):
         with patch.object(repositories, "get_app_setting", return_value=None):
-            self.assertEqual(detection_settings.current_model(Mock()), "xiaomi/mimo-v2.6-flash")
+            self.assertEqual(detection_settings.current_model(Mock()), "typesafe/jev-1.16")
+        self.assertIn({"value": "xiaomi/mimo-v2.6-flash", "label": "MiMo V2.6 Flash"}, detection_settings.MODEL_OPTIONS)
 
     def test_saved_model_is_not_overridden_by_environment_or_default(self):
         with patch.object(repositories, "get_app_setting", return_value="vendor/custom-vision"):
