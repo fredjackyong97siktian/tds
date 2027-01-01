@@ -12,6 +12,30 @@ from app.services import workflow_service as workflow
 
 
 class TheftWorksheetTests(unittest.TestCase):
+    def test_card_identity_resolves_entrylog_not_access_control_row(self):
+        db = Mock()
+        db.execute.return_value.mappings.return_value.first.return_value = {
+            "id": 456, "fingerprint": "example-fingerprint", "paymentMethodId": "pm_example",
+            "customerStripeId": "cus_example", "last4": "1234"}
+        with patch.object(repositories, "_whitelist_source_config") as access_config:
+            identity = repositories.get_credit_card_entry_identity(db, 456)
+        sql, params = db.execute.call_args.args
+        self.assertIn("from entrylogs", str(sql))
+        self.assertNotIn("from fingerprint", str(sql))
+        self.assertEqual(params["entry_id"], "456")
+        self.assertEqual(identity["fingerprint"], "example-fingerprint")
+        self.assertEqual(identity["payment_method_id"], "pm_example")
+        self.assertEqual(identity["customer_stripe_id"], "cus_example")
+        access_config.assert_not_called()
+
+    def test_missing_fingerprint_is_never_replaced_by_numeric_entry_id(self):
+        db = Mock()
+        db.execute.return_value.mappings.return_value.first.return_value = {"id": 456, "fingerprint": None}
+        self.assertIsNone(repositories.get_credit_card_entry_identity(db, 456)["fingerprint"])
+        with patch.object(repositories, "get_credit_card_entry_identity", return_value=None):
+            self.assertEqual(repositories._resolve_trigger_entry_identity(db,
+                phone_entry_id=None, credit_card_entry_id=456), ("Fingerprint", None))
+
     def test_paid_sen_becomes_ringgit_and_saved_items_are_loaded(self):
         saved = {"line_items": [{"name": "Bottle", "barcode": "123", "price": 2.5, "quantity": 1}]}
         with patch.object(workflow, "_get_session_entry_identity", return_value=("credit_card", 12)), \

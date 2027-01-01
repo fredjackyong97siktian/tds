@@ -206,7 +206,8 @@ def get_phone_entry_identity(db: Session, phone_entry_id: Any) -> dict[str, Any]
 
 
 def get_credit_card_entry_identity(db: Session, credit_card_entry_id: Any) -> dict[str, Any] | None:
-    source = _whitelist_source_config("entrylogs")
+    # Trigger card IDs reference entrylogs, not fingerprint access-control IDs.
+    source = _confidence_customer_source("card")
     row = _resolve_entry_source_row(db, source=source, entry_id=credit_card_entry_id)
     if row is None:
         return None
@@ -214,7 +215,7 @@ def get_credit_card_entry_identity(db: Session, credit_card_entry_id: Any) -> di
     return {
         "id": row.get(source["id_column"]),
         "entry_id": credit_card_entry_id,
-        "fingerprint": row.get(source["display_column"]) or row.get(source["value_column"]),
+        "fingerprint": row.get(source["display_column"]),
         "country": country,
         "payment_method_id": _pick_first(row, "paymentMethodId", "payment_method_id", "paymentMethod"),
         "charge_id": _pick_first(row, "charge", "chargeId", "charge_id"),
@@ -272,9 +273,8 @@ def _resolve_trigger_entry_identity(
         return "Phone Number", resolved_value if resolved_value is not None else str(phone_entry_id)
 
     if credit_card_entry_id is not None:
-        source = _whitelist_source_config("entrylogs")
-        resolved_value = _resolve_entry_source_value(db, source=source, entry_id=credit_card_entry_id)
-        return "Fingerprint", resolved_value if resolved_value is not None else str(credit_card_entry_id)
+        identity = get_credit_card_entry_identity(db, credit_card_entry_id)
+        return "Fingerprint", identity.get("fingerprint") if identity else None
 
     return None, None
 
