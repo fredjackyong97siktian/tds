@@ -6217,7 +6217,7 @@ def list_non_paid_transactions_for_session_window(
             select t.*
             from {transaction_table} t
             where t.{location_id_column} = :location_id
-              and coalesce(t.{transaction_status_column}, '') not in (:paid_status, 'theft_pending', 'theft_paid')
+              and coalesce(t.{transaction_status_column}, '') not in (:paid_status, 'theft_pending', 'theft', 'theft_paid')
               and t.{transaction_time_column} between :start_time and :end_time
             order by t.{transaction_time_column} asc, t.{transaction_id_column} asc
             """

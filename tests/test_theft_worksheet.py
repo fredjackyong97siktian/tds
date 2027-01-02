@@ -167,8 +167,7 @@ class TheftWorksheetTests(unittest.TestCase):
     def test_save_persists_without_stripe_or_whatsapp(self):
         payload = TheftWorksheetRequest(line_items=[{"name": "Bottle", "barcode": "0123", "price": 7.5, "quantity": 2}])
         with patch.object(repositories, "lock_theft_receipt_session", return_value=self.visit()), \
-             patch.object(repositories, "save_theft_worksheet") as save, \
-             patch.object(workflow, "trigger_theft_action_whatsapp") as whatsapp:
+             patch.object(repositories, "save_theft_worksheet") as save:
             db = Mock()
             db.execute.return_value.first.return_value = None
             db.execute.return_value.lastrowid = 7
@@ -176,7 +175,6 @@ class TheftWorksheetTests(unittest.TestCase):
         self.assertEqual(result["status"], "saved")
         self.assertFalse(result["charged"])
         self.assertEqual(save.call_args.args[2]["line_items"][0]["price"], 7.5)
-        whatsapp.assert_not_called()
 
     def visit(self, receipt=None):
         return {"location_id": 2, "location_name": "Edumetro, Subang",
@@ -286,12 +284,11 @@ class TheftWorksheetTests(unittest.TestCase):
         self.assertEqual(json.loads(params["worksheet"]), {"line_items": []})
         db.commit.assert_called_once()
 
-    def test_no_receipt_blocks_whatsapp(self):
-        with patch.object(repositories, "lock_theft_receipt_session", return_value=self.visit()), \
-             patch.object(workflow, "_whatsapp_send_text_message") as whatsapp:
-            with self.assertRaisesRegex(ValueError, "Save the items"):
-                workflow.trigger_theft_action_whatsapp(Mock(), session_id=1, saved_at="old", expected_total=750, message_text="test")
-            whatsapp.assert_not_called()
+    def test_whatsapp_is_not_sent_by_tds(self):
+        from app.routers.theft_actions import router
+        self.assertFalse(any(route.path.endswith("/whatsapp") for route in router.routes))
+        self.assertFalse(hasattr(workflow, "trigger_theft_action_whatsapp"))
+        self.assertFalse(hasattr(workflow, "_whatsapp_send_text_message"))
 
     def test_check_details_fees_total_and_duplicate_attempts(self):
         db = Mock()

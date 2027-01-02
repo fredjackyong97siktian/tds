@@ -111,7 +111,7 @@ def require_saved(db, session_id, saved_at, expected_total, action_type, expecte
 
 def mark_paid(db, receipt, amount):
     header = repositories._qualified_paid_table(settings.paid_transaction_table_name)
-    result = db.execute(text(f"""update {header} set status='theft_paid'
+    result = db.execute(text(f"""update {header} set status='theft'
         where receiptNumber=:receipt and status='theft_pending' and total=:amount"""),
         {"receipt": receipt, "amount": amount})
     if result.rowcount != 1:

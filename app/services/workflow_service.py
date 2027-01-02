@@ -9828,46 +9828,6 @@ def resolve_stripe_card_country_for_identity(identity: Mapping[str, Any] | None)
 # Theft actions never initiate card payments. Staff review customers in Stripe.
 
 
-def _whatsapp_send_text_message(*, to_phone_number: str, message_text: str) -> dict[str, Any]:
-    """Sends a freeform text message via the WhatsApp Cloud API (Meta),
-    direct integration - no BSP, no pre-approved template. Freeform is valid
-    here because the customer already messages the store's WhatsApp number
-    first as part of the QR entry flow, opening a genuine 24h customer-
-    service window this reply falls inside of.
-    """
-    access_token = str(settings.whatsapp_access_token or os.environ.get("WHATSAPP_ACCESS_TOKEN") or "").strip()
-    phone_number_id = str(settings.whatsapp_phone_number_id or os.environ.get("WHATSAPP_PHONE_NUMBER_ID") or "").strip()
-    if not access_token or not phone_number_id:
-        raise RuntimeError(
-            "WhatsApp Cloud API is not configured. Set THEFT_API_WHATSAPP_ACCESS_TOKEN and "
-            "THEFT_API_WHATSAPP_PHONE_NUMBER_ID."
-        )
-    base_url = str(settings.whatsapp_api_base_url or "https://graph.facebook.com/v20.0").rstrip("/")
-    body = {
-        "messaging_product": "whatsapp",
-        "to": to_phone_number,
-        "type": "text",
-        "text": {"body": message_text},
-    }
-    request = Request(
-        f"{base_url}/{phone_number_id}/messages",
-        data=json.dumps(body).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {access_token}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    try:
-        with urlopen(request, timeout=settings.whatsapp_timeout_seconds) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except HTTPError as exc:
-        error_body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"WhatsApp request failed with HTTP {exc.code}: {error_body}") from exc
-    except URLError as exc:
-        raise RuntimeError(f"WhatsApp request failed: {exc}") from exc
-
-
 def _get_session_entry_identity(db: Session, session_id: int) -> tuple[str | None, Any | None]:
     """Returns (identity_type, entry_id) for a session's own entry trigger -
     ("credit_card", credit_card_entry_id), ("phone", phone_entry_id), or
@@ -9949,73 +9909,6 @@ def get_theft_action_worksheet(db: Session, session_id: int) -> dict[str, Any]:
         "paid_total_amount": repositories.get_transaction_total_amount(db, session_id) / 100,
         "saved_worksheet": saved,
     }
-
-
-def trigger_theft_action_whatsapp(
-    db: Session,
-    *,
-    session_id: int,
-    message_text: str,
-    saved_at: str,
-    expected_total: int,
-    expected_paid: int = 0,
-    recipient: str | None = None,
-    triggered_by: str | None = None,
-) -> dict[str, Any]:
-    """Sends a human-confirmed WhatsApp message about a session's unpaid
-    items. Works for a phone-entry session directly, or as a fallback for a
-    credit-card-entry session whose Stripe charge failed and has a phone
-    number linked via entrylink - in either case the caller already knows
-    which phone number to use (see get_theft_action_worksheet /
-    resolve_theft_action_fallback_phone) before calling this.
-    """
-    theft_receipts.require_saved(db, session_id, saved_at, expected_total, "whatsapp_message", expected_paid)
-    identity_type, entry_id = _get_session_entry_identity(db, session_id)
-    phone_number: str | None = None
-    if identity_type == "phone" and entry_id is not None:
-        phone_identity = repositories.get_phone_entry_identity(db, entry_id)
-        phone_number = (phone_identity or {}).get("phone_number")
-    elif identity_type == "credit_card" and entry_id is not None:
-        phone_number = resolve_theft_action_fallback_phone(db, session_id, recipient)
-    if recipient is not None and recipient != phone_number:
-        raise ValueError("The selected phone number has changed. Refresh and confirm the recipient.")
-    if not phone_number:
-        raise ValueError(f"No phone number is available for session {session_id} to send a WhatsApp message to.")
-    if not message_text.strip():
-        raise ValueError("Message text is required.")
-
-    theft_action = repositories.create_theft_action(
-        db,
-        {
-            "session_id": session_id,
-            "action_type": "whatsapp_message",
-            "status": "pending",
-            "identity_type": identity_type,
-            "identity_entry_id": str(entry_id) if entry_id is not None else None,
-            "message_text": message_text,
-            "triggered_by": triggered_by,
-        },
-    )
-    theft_action_id = int(theft_action["id"])
-    try:
-        whatsapp_response = _whatsapp_send_text_message(to_phone_number=phone_number, message_text=message_text)
-    except Exception as exc:
-        return repositories.update_theft_action(
-            db,
-            theft_action_id,
-            {"status": "failed", "error_message": str(exc)},
-        )
-    messages = whatsapp_response.get("messages")
-    message_id = messages[0].get("id") if isinstance(messages, list) and messages and isinstance(messages[0], Mapping) else None
-    return repositories.update_theft_action(
-        db,
-        theft_action_id,
-        {
-            "status": "success",
-            "provider_reference": message_id,
-            "provider_response": whatsapp_response,
-        },
-    )
 
 
 def resolve_theft_action_fallback_phone(db: Session, session_id: int, recipient: str | None = None) -> str | None:

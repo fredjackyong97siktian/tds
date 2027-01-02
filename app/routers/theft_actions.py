@@ -3,6 +3,7 @@ import os
 import re
 import secrets
 from datetime import datetime, timezone
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -50,16 +51,12 @@ class ReceiptActionRequest(BaseModel):
     triggered_by: str | None = None
 
 
-class BankPaymentRequest(ReceiptActionRequest):
+class ManualPaymentRequest(ReceiptActionRequest):
+    payment_method: Literal["bank_transfer", "stripe"] = "bank_transfer"
     payment_sen: int = Field(gt=0, strict=True)
     reference: str = Field(min_length=1, max_length=191)
     paid_at: datetime
     proof: str = Field(min_length=1, max_length=6990508)
-
-
-class TheftActionWhatsappRequest(ReceiptActionRequest):
-    message_text: str = Field(min_length=1)
-    recipient: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 @router.get("/worksheet", dependencies=[Depends(require_dashboard)])
@@ -155,30 +152,33 @@ def search_products(session_id: int, q: str = Query(min_length=2, max_length=100
 
 
 @router.post("/bank", dependencies=[Depends(require_dashboard)])
-def bank_payment(session_id: int, payload: BankPaymentRequest, db: Session = Depends(get_transaction_db)):
+def record_payment(session_id: int, payload: ManualPaymentRequest, db: Session = Depends(get_transaction_db)):
     try:
-        if not payload.reference.strip() or not payload.paid_at.tzinfo or payload.paid_at > datetime.now(timezone.utc):
-            raise ValueError("Provide the bank reference and actual transfer time, not a future time.")
+        reference = payload.reference.strip()
+        if not reference or not payload.paid_at.tzinfo or payload.paid_at > datetime.now(timezone.utc):
+            raise ValueError("Provide the payment reference and actual payment time, not a future time.")
+        if payload.payment_method == "stripe" and not re.fullmatch(r"pi_[A-Za-z0-9]+", reference):
+            raise ValueError("Use the Stripe PaymentIntent ID starting with pi_.")
         pdf = payment_proofs.bank_pdf(payload.proof)
         worksheet, balance = theft_receipts.require_saved(
-            db, session_id, payload.saved_at, payload.expected_total, "bank_transfer", payload.expected_paid)
+            db, session_id, payload.saved_at, payload.expected_total, payload.payment_method, payload.expected_paid)
         payment_id, _ = payment_proofs.record(
-            db, session_id, worksheet, balance, payload.payment_sen, "bank_transfer",
-            payload.reference.strip(), payload.triggered_by or "dashboard",
+            db, session_id, worksheet, balance, payload.payment_sen, payload.payment_method,
+            reference, payload.triggered_by or "dashboard",
             paid_at=payload.paid_at.astimezone(timezone.utc).replace(tzinfo=None))
         payment_proofs.store_pdf(db, payment_proofs.get_payment(db, session_id, payment_id), pdf)
         db.commit()
         return {"status": "success", "payment_id": payment_id}
     except IntegrityError as exc:
         db.rollback()
-        raise HTTPException(409, "Could not record payment. Check for a duplicate bank reference.") from exc
+        raise HTTPException(409, "Could not record payment. Check for a duplicate payment reference.") from exc
     except (ValueError, theft_receipts.ReceiptConflict) as exc:
         db.rollback()
         raise HTTPException(400, str(exc)) from exc
     except Exception as exc:
         db.rollback()
-        logger.exception("Bank payment upload failed for session %s", session_id)
-        raise HTTPException(503, "Could not save bank proof. Refresh payment history before retrying.") from exc
+        logger.exception("Payment upload failed for session %s", session_id)
+        raise HTTPException(503, "Could not save payment proof. Refresh payment history before retrying.") from exc
 
 
 @router.post("/payments/{payment_id}/receipt", dependencies=[Depends(require_dashboard)])
@@ -193,27 +193,3 @@ def download_receipt(session_id: int, payment_id: int, db: Session = Depends(get
     except Exception as exc:
         logger.exception("Proof unavailable for payment %s", payment_id)
         raise HTTPException(503, "Receipt unavailable. Retry the download, not the payment.") from exc
-
-
-@router.post("/whatsapp", dependencies=[Depends(require_dashboard)])
-def send_whatsapp(
-    session_id: int,
-    payload: TheftActionWhatsappRequest,
-    db: Session = Depends(get_transaction_db),
-) -> dict:
-    try:
-        return workflow_service.trigger_theft_action_whatsapp(
-            db,
-            session_id=session_id,
-            message_text=payload.message_text,
-            expected_paid=payload.expected_paid,
-            saved_at=payload.saved_at,
-            expected_total=payload.expected_total,
-            recipient=payload.recipient,
-            triggered_by=payload.triggered_by,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception("Theft action WhatsApp send failed for session_id=%s", session_id)
-        raise HTTPException(status_code=500, detail=f"Theft action WhatsApp send failed: {exc}") from exc
