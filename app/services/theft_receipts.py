@@ -1,5 +1,6 @@
 """Write the pending POS receipt in the worksheet's database transaction."""
 
+import json
 from datetime import timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -31,6 +32,92 @@ def receipt_lines(items):
     return lines
 
 
+def totals(worksheet, lines):
+    before = sum(line["subtotal"] for line in lines)
+    surcharge = (before * 15 + 50) // 100 if worksheet["apply_surcharge"] else 0
+    return before, before + surcharge + (500 if worksheet["apply_flat_fee"] else 0)
+
+
+def verified_total(db, location_id, worksheet, *, lock=False):
+    """Only enable actions for an intact pending receipt and its exact saved rows."""
+    if not worksheet or not worksheet.get("receipt_number") or not worksheet.get("line_items"):
+        return None
+    header = repositories._qualified_paid_table(settings.paid_transaction_table_name)
+    detail = repositories._qualified_paid_table(settings.paid_transaction_detail_table_name)
+    suffix = " for update" if lock else ""
+    rows = db.execute(text(f"""
+        select t.total, t.beforetotal, d.RowID, d.barcode, d.`text`, d.price, d.quantity, d.subtotal
+        from {header} t join {detail} d on d.receiptNumber=t.receiptNumber
+        where t.receiptNumber=:receipt and t.locationId=:location and t.status='theft_pending'
+          and coalesce(t.isRefund,0)=0 and coalesce(d.isRefund,0)=0{suffix}
+    """), {"receipt": worksheet["receipt_number"], "location": location_id}).mappings().all()
+    items = worksheet["line_items"]
+    if not rows or len(rows) != len(items):
+        return None
+    lines = receipt_lines(items)
+    expected = {item.get("row_id"): line for item, line in zip(items, lines, strict=True)}
+    for row in rows:
+        if expected.get(row["RowID"]) != dict(barcode=row["barcode"], name=row["text"],
+                price=row["price"], quantity=row["quantity"], subtotal=row["subtotal"]):
+            return None
+    if totals(worksheet, lines) != (rows[0]["beforetotal"], rows[0]["total"]):
+        return None
+    return rows[0]["total"]
+
+
+def payments(db, session_id, receipt):
+    if not receipt:
+        return []
+    rows = db.execute(text(f"""
+        select id, session_id, receipt_number, payment_method, payment_reference, stripe_charge_id,
+               amount_sen, paid_at_utc, receipt_url, theft_action_id
+        from {repositories._table('theft_payment_receipt')}
+        where receipt_number=:receipt order by id
+    """), {"receipt": receipt}).mappings().all()
+    if any(row["session_id"] != session_id for row in rows):
+        raise ValueError("Receipt belongs to another session. Review payment history.")
+    return [dict(row, sequence=i) for i, row in enumerate(rows, 1)]
+
+
+def require_saved(db, session_id, saved_at, expected_total, action_type, expected_paid=0):
+    visit = repositories.lock_theft_receipt_session(db, session_id)
+    worksheet = visit.get("worksheet") or {}
+    if isinstance(worksheet, str):
+        worksheet = json.loads(worksheet)
+    if not worksheet or worksheet.get("saved_at") != saved_at:
+        raise ValueError("Save the items first or refresh to review the latest receipt.")
+    amount = verified_total(db, visit["location_id"], worksheet, lock=True)
+    if not amount or amount != expected_total:
+        raise ValueError("Receipt items or total changed or are missing. Refresh before continuing.")
+    # The session lock serializes this check with insertion of the pending action.
+    if db.execute(text(f"""
+        select a.id from {repositories._table('theft_action')} a
+        where a.session_id=:session and (
+            (a.action_type='whatsapp_message' and :action='whatsapp_message' and a.status in ('pending','success'))
+            or (a.action_type='stripe_charge' and (a.status='pending' or (a.status='success' and not exists (
+                select 1 from {repositories._table('theft_payment_receipt')} p
+                where p.theft_action_id=a.id and p.receipt_number=:receipt
+            )))))
+        limit 1 for update
+    """), {"session": session_id, "action": action_type, "receipt": worksheet["receipt_number"]}).first():
+        raise ValueError("An action is pending or already completed. Check action history.")
+    history = payments(db, session_id, worksheet["receipt_number"])
+    paid = sum(row["amount_sen"] for row in history)
+    if paid != expected_paid or paid >= amount:
+        raise ValueError("Payment balance has changed. Refresh before continuing.")
+    worksheet["total_sen"] = amount
+    return worksheet, amount - paid
+
+
+def mark_paid(db, receipt, amount):
+    header = repositories._qualified_paid_table(settings.paid_transaction_table_name)
+    result = db.execute(text(f"""update {header} set status='theft_paid'
+        where receiptNumber=:receipt and status='theft_pending' and total=:amount"""),
+        {"receipt": receipt, "amount": amount})
+    if result.rowcount != 1:
+        raise ReceiptConflict("Payment needs reconciliation. Do not retry.")
+
+
 def write_pending(db, session_id, worksheet):
     lines = receipt_lines(worksheet["line_items"])
     visit = repositories.lock_theft_receipt_session(db, session_id)
@@ -41,9 +128,8 @@ def write_pending(db, session_id, worksheet):
     zone = ZoneInfo(settings.time_period_timezone)
     local = entered.astimezone(zone) if entered.tzinfo else entered.replace(tzinfo=zone)
     receipt = local.strftime("TFT%Y%m%d%H%M%S")
-    before = sum(line["subtotal"] for line in lines)
-    surcharge = (before * 15 + 50) // 100 if worksheet["apply_surcharge"] else 0
-    total = before + surcharge + (500 if worksheet["apply_flat_fee"] else 0)
+    before, total = totals(worksheet, lines)
+    worksheet["total_sen"] = total
     if total > 2_147_483_647:
         raise ValueError("Total exceeds the POS receipt limit.")
     params = {"receipt": receipt, "machine": machine, "location": visit["location_id"],
@@ -59,7 +145,12 @@ def write_pending(db, session_id, worksheet):
         raise ReceiptConflict("The session entry time changed. Review its existing receipt before saving.")
     if previous:
         row = db.execute(text(f"""select status, locationId from {header}
-            where receiptNumber=:receipt for update"""), params).mappings().one_or_none()
+            where receiptNumber=:receipt and not exists (
+                select 1 from {repositories._table('theft_action')}
+                where session_id=:session and action_type='stripe_charge' and status in ('pending','success')
+            ) and not exists (
+                select 1 from {repositories._table('theft_payment_receipt')} where receipt_number=:receipt
+            ) for update"""), {**params, "session": session_id}).mappings().one_or_none()
         if not row or row["status"] != "theft_pending" or row["locationId"] != visit["location_id"]:
             raise ReceiptConflict("The linked receipt is missing, changed location or is no longer pending.")
         saved = db.execute(text(f"""select RowID from {detail}

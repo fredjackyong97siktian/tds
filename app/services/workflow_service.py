@@ -48,7 +48,7 @@ from ..spaces import (
     upload_private_file,
 )
 from .. import vector_repositories
-from . import jev_pipeline, retrieval_lease
+from . import jev_pipeline, retrieval_lease, theft_receipts
 from ..storage import (
     alert_tmp_video_path,
     build_spaces_object_key,
@@ -9741,40 +9741,6 @@ def _stripe_get(path: str, params: Mapping[str, Any] | None = None) -> dict[str,
         raise RuntimeError(f"Stripe request failed: {exc}") from exc
 
 
-def _stripe_post(path: str, body: Mapping[str, Any], *, idempotency_key: str | None = None) -> dict[str, Any]:
-    """POST to the Stripe API - form-encoded body, same as _stripe_get's auth
-    pattern. idempotency_key should be a stable value tied to the specific
-    theft_action row being charged (e.g. f"theft_action_{theft_action_id}"),
-    so a network retry after an ambiguous response can never create a
-    second, duplicate charge - Stripe deduplicates on this key server-side
-    for 24h regardless of how many times the same request is sent.
-    """
-    secret_key = str(settings.stripe_secret_key or os.environ.get("STRIPE_SECRET_KEY") or "").strip()
-    if not secret_key:
-        raise RuntimeError("Stripe API key is not configured. Set THEFT_API_STRIPE_SECRET_KEY.")
-    base_url = str(settings.stripe_api_base_url or "https://api.stripe.com/v1").rstrip("/")
-    headers = {
-        "Authorization": f"Bearer {secret_key}",
-        "Content-Type": "application/x-www-form-urlencoded",
-    }
-    if idempotency_key:
-        headers["Idempotency-Key"] = idempotency_key
-    request = Request(
-        f"{base_url}/{path.lstrip('/')}",
-        data=urlencode(body, doseq=True).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    try:
-        with urlopen(request, timeout=settings.stripe_charge_timeout_seconds) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except HTTPError as exc:
-        error_body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Stripe request failed with HTTP {exc.code}: {error_body}") from exc
-    except URLError as exc:
-        raise RuntimeError(f"Stripe request failed: {exc}") from exc
-
-
 def _card_country_from_stripe_payload(payload: Mapping[str, Any]) -> str | None:
     return (
         _nested_get(payload, "card", "country")
@@ -9859,13 +9825,7 @@ def resolve_stripe_card_country_for_identity(identity: Mapping[str, Any] | None)
 
 
 # ---------------------------------------------------------------------------
-# Theft Action (Beta) - a human explicitly reviews a 'detected' session and
-# chooses to either charge the customer's card via Stripe or send them a
-# WhatsApp message about the unpaid items. Deliberately NEVER automatic:
-# every function below requires the caller (the dashboard, after its own
-# confirm dialog) to already have a concrete amount/message decided - there
-# is no code path here that decides on its own to charge or message anyone.
-# ---------------------------------------------------------------------------
+# Theft actions never initiate card payments. Staff review customers in Stripe.
 
 
 def _whatsapp_send_text_message(*, to_phone_number: str, message_text: str) -> dict[str, Any]:
@@ -9958,154 +9918,37 @@ def get_theft_action_worksheet(db: Session, session_id: int) -> dict[str, Any]:
         card_identity = repositories.get_credit_card_entry_identity(db, entry_id)
         identity_detail["last4"] = (card_identity or {}).get("last4")
         identity_detail["fingerprint"] = (card_identity or {}).get("fingerprint")
-        identity_detail["has_stripe_payment_method"] = bool(
-            (card_identity or {}).get("payment_method_id") and (card_identity or {}).get("customer_stripe_id")
-        )
+        customer_id = str((card_identity or {}).get("customer_stripe_id") or "").strip()
+        identity_detail["stripe_customer_id"] = customer_id if re.fullmatch(r"cus_[A-Za-z0-9]+", customer_id) else None
     elif identity_type == "phone" and entry_id is not None:
         phone_identity = repositories.get_phone_entry_identity(db, entry_id)
         identity_detail["phone_number"] = (phone_identity or {}).get("phone_number")
-    summary = repositories.get_session(db, session_id).get("result_summary") or {}
+    session = repositories.get_session(db, session_id)
+    summary = session.get("result_summary") or {}
     if isinstance(summary, str):
         summary = json.loads(summary)
+    saved = summary.get("theft_worksheet")
+    payments = theft_receipts.payments(db, session_id, (saved or {}).get("receipt_number"))
+    paid = sum(row["amount_sen"] for row in payments)
+    if saved and saved.get("receipt_number"):
+        verified = theft_receipts.verified_total(db, session["location_id"], saved)
+        saved = {**saved, "total_sen": verified or saved.get("total_sen"), "verified": bool(verified)}
+    actions = repositories.list_theft_actions_for_session(db, session_id)
+    recorded = {row["theft_action_id"] for row in payments}
+    legacy_charge = any(a["action_type"] == "stripe_charge" and a["status"] == "success"
+                        and a["id"] not in recorded for a in actions)
     return {
         "session_id": session_id,
         "identity": identity_detail,
-        "actions": repositories.list_theft_actions_for_session(db, session_id),
-        "already_charged": repositories.has_successful_theft_action(
-            db, session_id=session_id, action_type="stripe_charge"
-        ),
+        "actions": actions,
+        "payments": payments,
+        "already_charged": legacy_charge or bool(paid and paid >= (saved.get("total_sen") or 0)),
         "already_messaged": repositories.has_successful_theft_action(
             db, session_id=session_id, action_type="whatsapp_message"
         ),
         "paid_total_amount": repositories.get_transaction_total_amount(db, session_id) / 100,
-        "saved_worksheet": summary.get("theft_worksheet"),
+        "saved_worksheet": saved,
     }
-
-
-def _line_items_total(line_items: list[Mapping[str, Any]]) -> float:
-    total = 0.0
-    for item in line_items:
-        try:
-            price = float(item.get("price") or 0)
-            quantity = float(item.get("quantity") or 1)
-        except (TypeError, ValueError):
-            continue
-        total += price * quantity
-    return round(total, 2)
-
-
-def trigger_theft_action_charge(
-    db: Session,
-    *,
-    session_id: int,
-    line_items: list[Mapping[str, Any]],
-    triggered_by: str | None = None,
-) -> dict[str, Any]:
-    """Charges the session's credit-card entry via Stripe for a human-
-    confirmed amount (the dashboard's own confirm dialog is the only gate -
-    this function does not ask again and does not decide the amount itself).
-    Refuses outright if this session already has a successful charge -
-    the idempotency guard against a double-charge from a second click,
-    a page refresh, or two staff members acting at once.
-    """
-    if repositories.has_successful_theft_action(db, session_id=session_id, action_type="stripe_charge"):
-        raise ValueError(f"Session {session_id} has already been successfully charged for this theft.")
-    identity_type, entry_id = _get_session_entry_identity(db, session_id)
-    if identity_type != "credit_card" or entry_id is None:
-        raise ValueError(f"Session {session_id}'s entry was not a credit-card entry - cannot charge via Stripe.")
-    card_identity = repositories.get_credit_card_entry_identity(db, entry_id)
-    if not card_identity:
-        raise ValueError(f"Could not resolve the credit-card identity for session {session_id}.")
-    payment_method_id = _extract_stripe_id(card_identity.get("payment_method_id"), "pm")
-    customer_stripe_id = str(card_identity.get("customer_stripe_id") or "").strip() or None
-    if not payment_method_id or not customer_stripe_id:
-        raise ValueError(
-            f"Session {session_id}'s credit-card entry has no usable Stripe payment_method_id/customer id on file."
-        )
-    amount = _line_items_total(line_items)
-    if amount <= 0:
-        raise ValueError("Theft action amount must be greater than zero - add at least one line item.")
-
-    theft_action = repositories.create_theft_action(
-        db,
-        {
-            "session_id": session_id,
-            "action_type": "stripe_charge",
-            "status": "pending",
-            "identity_type": identity_type,
-            "identity_entry_id": str(entry_id),
-            "amount": amount,
-            "currency": "MYR",
-            "line_items": list(line_items),
-            "triggered_by": triggered_by,
-        },
-    )
-    theft_action_id = int(theft_action["id"])
-    try:
-        stripe_response = _stripe_post(
-            "payment_intents",
-            {
-                "amount": int(round(amount * 100)),
-                "currency": "myr",
-                "customer": customer_stripe_id,
-                "payment_method": payment_method_id,
-                "off_session": "true",
-                "confirm": "true",
-                "description": f"Theft recovery charge for session {session_id}",
-            },
-            idempotency_key=f"tds_theft_action_{theft_action_id}",
-        )
-    except Exception as exc:
-        return repositories.update_theft_action(
-            db,
-            theft_action_id,
-            {"status": "failed", "error_message": str(exc)},
-        )
-
-    stripe_status = str(stripe_response.get("status") or "")
-    if stripe_status != "succeeded":
-        return repositories.update_theft_action(
-            db,
-            theft_action_id,
-            {
-                "status": "failed",
-                "provider_reference": stripe_response.get("id"),
-                "provider_response": stripe_response,
-                "error_message": f"Stripe PaymentIntent ended in status={stripe_status!r}, not 'succeeded'.",
-            },
-        )
-
-    # Recorded as a real session_transaction so it shows up in Transaction
-    # Details alongside every other receipt, keeping this session's
-    # accounting trail complete instead of the recovered amount only ever
-    # existing inside this theft_action's own audit row.
-    session_transaction_id = repositories.create_transaction(
-        db,
-        session_id,
-        {
-            "receipt_number": f"theft_recovery_{theft_action_id}",
-            "transaction_time": datetime.now(UTC),
-            "total_items": sum(int(item.get("quantity") or 1) for item in line_items),
-            "total_amount": int(round(amount * 100)),
-            "raw_payload": {
-                "status": "paid",
-                "source": "theft_action_stripe_charge",
-                "theft_action_id": theft_action_id,
-                "line_items": list(line_items),
-                "stripe_payment_intent_id": stripe_response.get("id"),
-            },
-        },
-    )
-    return repositories.update_theft_action(
-        db,
-        theft_action_id,
-        {
-            "status": "success",
-            "provider_reference": stripe_response.get("id"),
-            "provider_response": stripe_response,
-            "session_transaction_id": session_transaction_id,
-        },
-    )
 
 
 def trigger_theft_action_whatsapp(
@@ -10113,6 +9956,10 @@ def trigger_theft_action_whatsapp(
     *,
     session_id: int,
     message_text: str,
+    saved_at: str,
+    expected_total: int,
+    expected_paid: int = 0,
+    recipient: str | None = None,
     triggered_by: str | None = None,
 ) -> dict[str, Any]:
     """Sends a human-confirmed WhatsApp message about a session's unpaid
@@ -10122,15 +9969,16 @@ def trigger_theft_action_whatsapp(
     which phone number to use (see get_theft_action_worksheet /
     resolve_theft_action_fallback_phone) before calling this.
     """
-    if repositories.has_successful_theft_action(db, session_id=session_id, action_type="whatsapp_message"):
-        raise ValueError(f"Session {session_id} has already had a theft-action WhatsApp message sent.")
+    theft_receipts.require_saved(db, session_id, saved_at, expected_total, "whatsapp_message", expected_paid)
     identity_type, entry_id = _get_session_entry_identity(db, session_id)
     phone_number: str | None = None
     if identity_type == "phone" and entry_id is not None:
         phone_identity = repositories.get_phone_entry_identity(db, entry_id)
         phone_number = (phone_identity or {}).get("phone_number")
     elif identity_type == "credit_card" and entry_id is not None:
-        phone_number = repositories.get_theft_action_fallback_phone_number(db, fingerprint_entry_id=entry_id)
+        phone_number = resolve_theft_action_fallback_phone(db, session_id, recipient)
+    if recipient is not None and recipient != phone_number:
+        raise ValueError("The selected phone number has changed. Refresh and confirm the recipient.")
     if not phone_number:
         raise ValueError(f"No phone number is available for session {session_id} to send a WhatsApp message to.")
     if not message_text.strip():
@@ -10170,15 +10018,16 @@ def trigger_theft_action_whatsapp(
     )
 
 
-def resolve_theft_action_fallback_phone(db: Session, session_id: int) -> str | None:
-    """Used by the dashboard to decide whether to offer a "Send WhatsApp
-    instead" option after a Stripe charge attempt failed - None means there
-    genuinely is no recourse (per the decision: "if no [entrylink], nothing
-    can do, just give the outcome of the Stripe [call]")."""
-    identity_type, entry_id = _get_session_entry_identity(db, session_id)
-    if identity_type != "credit_card" or entry_id is None:
+def resolve_theft_action_fallback_phone(db: Session, session_id: int, recipient: str | None = None) -> str | None:
+    access = get_theft_action_access(db, session_id)
+    if access.get("method") != "entrylogs":
         return None
-    return repositories.get_theft_action_fallback_phone_number(db, fingerprint_entry_id=entry_id)
+    phones = {row["display_value"] for row in repositories.linked_entry_access(db, access)}
+    if recipient is not None:
+        if recipient not in phones:
+            raise ValueError("That phone number is not linked to this card. Refresh before sending.")
+        return recipient
+    return next(iter(phones)) if len(phones) == 1 else None
 
 
 def _evaluate_country_code_check(

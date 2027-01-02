@@ -1,15 +1,17 @@
 import logging
+import os
 import re
+import secrets
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from ..db import get_transaction_db
-from ..services import workflow_service, theft_receipts
-from .. import repositories
+from ..services import workflow_service, theft_receipts, payment_proofs
+from .. import repositories, spaces
 
 
 router = APIRouter(prefix="/api/v1/sessions/{session_id}/theft-action", tags=["theft-actions"])
@@ -33,17 +35,34 @@ class TheftWorksheetRequest(BaseModel):
     apply_flat_fee: bool = False
 
 
-class TheftActionChargeRequest(BaseModel):
-    line_items: list[TheftActionLineItem] = Field(min_length=1)
+def require_dashboard(x_tds_action_key: str = Header(default="")):
+    key = os.getenv("TDS_ACTION_KEY", "")
+    if len(key) < 32:
+        raise HTTPException(503, "Configure TDS_ACTION_KEY on both servers.")
+    if not secrets.compare_digest(key.encode(), x_tds_action_key.encode()):
+        raise HTTPException(403, "Dashboard authorization required.")
+
+
+class ReceiptActionRequest(BaseModel):
+    saved_at: str = Field(min_length=1, max_length=64)
+    expected_total: int = Field(gt=0, strict=True)
+    expected_paid: int = Field(default=0, ge=0, strict=True)
     triggered_by: str | None = None
 
 
-class TheftActionWhatsappRequest(BaseModel):
+class BankPaymentRequest(ReceiptActionRequest):
+    payment_sen: int = Field(gt=0, strict=True)
+    reference: str = Field(min_length=1, max_length=191)
+    paid_at: datetime
+    proof: str = Field(min_length=1, max_length=6990508)
+
+
+class TheftActionWhatsappRequest(ReceiptActionRequest):
     message_text: str = Field(min_length=1)
-    triggered_by: str | None = None
+    recipient: str | None = Field(default=None, min_length=1, max_length=64)
 
 
-@router.get("/worksheet")
+@router.get("/worksheet", dependencies=[Depends(require_dashboard)])
 def get_worksheet(session_id: int, db: Session = Depends(get_transaction_db)) -> dict:
     try:
         return workflow_service.get_theft_action_worksheet(db, session_id)
@@ -54,7 +73,13 @@ def get_worksheet(session_id: int, db: Session = Depends(get_transaction_db)) ->
 @router.get("/access")
 def get_access(session_id: int, db: Session = Depends(get_transaction_db)) -> dict:
     try:
-        return workflow_service.get_theft_action_access(db, session_id)
+        access = workflow_service.get_theft_action_access(db, session_id)
+        try:
+            return {**access, "linked": repositories.linked_entry_access(db, access)}
+        except SQLAlchemyError:
+            db.rollback()
+            logger.exception("Linked identity lookup failed: session_id=%s", session_id)
+            return {**access, "linked_error": "Cannot load linked identities. Check SELECT access to entrylink, fingerprint and phonenumber."}
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except SQLAlchemyError as exc:
@@ -69,7 +94,7 @@ def get_fallback_phone(session_id: int, db: Session = Depends(get_transaction_db
     return {"session_id": session_id, "phone_number": phone_number}
 
 
-@router.put("/worksheet")
+@router.put("/worksheet", dependencies=[Depends(require_dashboard)])
 def save_worksheet(session_id: int, payload: TheftWorksheetRequest, db: Session = Depends(get_transaction_db)) -> dict:
     try:
         worksheet = {**payload.model_dump(), "saved_at": datetime.now(timezone.utc).isoformat()}
@@ -129,27 +154,48 @@ def search_products(session_id: int, q: str = Query(min_length=2, max_length=100
         raise HTTPException(status_code=503, detail="Product catalog unavailable. Check SELECT access to sesamedb.product and its EAN/product-name columns. You can still enter items manually.") from exc
 
 
-@router.post("/charge")
-def charge(
-    session_id: int,
-    payload: TheftActionChargeRequest,
-    db: Session = Depends(get_transaction_db),
-) -> dict:
+@router.post("/bank", dependencies=[Depends(require_dashboard)])
+def bank_payment(session_id: int, payload: BankPaymentRequest, db: Session = Depends(get_transaction_db)):
     try:
-        return workflow_service.trigger_theft_action_charge(
-            db,
-            session_id=session_id,
-            line_items=[item.model_dump() for item in payload.line_items],
-            triggered_by=payload.triggered_by,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not payload.reference.strip() or not payload.paid_at.tzinfo or payload.paid_at > datetime.now(timezone.utc):
+            raise ValueError("Provide the bank reference and actual transfer time, not a future time.")
+        pdf = payment_proofs.bank_pdf(payload.proof)
+        worksheet, balance = theft_receipts.require_saved(
+            db, session_id, payload.saved_at, payload.expected_total, "bank_transfer", payload.expected_paid)
+        payment_id, _ = payment_proofs.record(
+            db, session_id, worksheet, balance, payload.payment_sen, "bank_transfer",
+            payload.reference.strip(), payload.triggered_by or "dashboard",
+            paid_at=payload.paid_at.astimezone(timezone.utc).replace(tzinfo=None))
+        payment_proofs.store_pdf(db, payment_proofs.get_payment(db, session_id, payment_id), pdf)
+        db.commit()
+        return {"status": "success", "payment_id": payment_id}
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "Could not record payment. Check for a duplicate bank reference.") from exc
+    except (ValueError, theft_receipts.ReceiptConflict) as exc:
+        db.rollback()
+        raise HTTPException(400, str(exc)) from exc
     except Exception as exc:
-        logger.exception("Theft action Stripe charge failed for session_id=%s", session_id)
-        raise HTTPException(status_code=500, detail=f"Theft action charge failed: {exc}") from exc
+        db.rollback()
+        logger.exception("Bank payment upload failed for session %s", session_id)
+        raise HTTPException(503, "Could not save bank proof. Refresh payment history before retrying.") from exc
 
 
-@router.post("/whatsapp")
+@router.post("/payments/{payment_id}/receipt", dependencies=[Depends(require_dashboard)])
+def download_receipt(session_id: int, payment_id: int, db: Session = Depends(get_transaction_db)):
+    try:
+        row = payment_proofs.get_payment(db, session_id, payment_id)
+        if not row["receipt_url"]:
+            payment_proofs.archive_stripe(db, session_id, payment_id)
+        return {"url": spaces.generate_presigned_download_url(payment_proofs.object_key(row), 120)}
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Proof unavailable for payment %s", payment_id)
+        raise HTTPException(503, "Receipt unavailable. Retry the download, not the payment.") from exc
+
+
+@router.post("/whatsapp", dependencies=[Depends(require_dashboard)])
 def send_whatsapp(
     session_id: int,
     payload: TheftActionWhatsappRequest,
@@ -160,6 +206,10 @@ def send_whatsapp(
             db,
             session_id=session_id,
             message_text=payload.message_text,
+            expected_paid=payload.expected_paid,
+            saved_at=payload.saved_at,
+            expected_total=payload.expected_total,
+            recipient=payload.recipient,
             triggered_by=payload.triggered_by,
         )
     except ValueError as exc:

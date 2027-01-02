@@ -3,6 +3,7 @@ from datetime import datetime
 import unittest
 from unittest.mock import Mock, patch
 from fastapi import HTTPException
+from sqlalchemy import create_engine
 from sqlalchemy.exc import OperationalError
 
 from pydantic import ValidationError
@@ -10,9 +11,38 @@ from pydantic import ValidationError
 from app import repositories
 from app.routers.theft_actions import TheftActionLineItem, TheftWorksheetRequest, save_worksheet, search_products
 from app.services import workflow_service as workflow
+from app.services import theft_receipts
 
 
 class TheftWorksheetTests(unittest.TestCase):
+    def test_linked_access_in_both_directions_and_duplicate_links(self):
+        with create_engine("sqlite://").connect() as db:
+            db.exec_driver_sql("create table fingerprint (id integer, fingerprint text, status text)")
+            db.exec_driver_sql("create table phonenumber (id integer, participantId text, status text)")
+            db.exec_driver_sql("create table entrylink (fingerprintId integer, phonenumberId integer)")
+            db.exec_driver_sql("insert into fingerprint values (42, 'card', 'DEMANDING')")
+            db.exec_driver_sql("insert into phonenumber values (7, '60123', 'ACCESS'), (8, '60456', 'BLOCKED')")
+            db.exec_driver_sql("insert into entrylink values (42,7),(42,7),(42,8)")
+            phones = repositories.linked_entry_access(db, {"method": "entrylogs", "entry_id": "42"})
+            self.assertEqual([p["display_value"] for p in phones], ["60123", "60456"])
+            self.assertEqual(phones[1]["status"], "BLOCKED")
+            self.assertEqual(repositories.linked_entry_access(db, phones[0]), [
+                {"method": "entrylogs", "entry_id": "42", "display_value": "card", "status": "DEMANDING"}])
+            self.assertEqual(repositories.linked_entry_access(db, {"method": "entrylogs", "entry_id": "99"}), [])
+
+    def test_card_recipient_must_still_be_linked(self):
+        db = Mock()
+        card = {"entry_id": "42", "method": "entrylogs"}
+        with patch.object(workflow, "get_theft_action_access", return_value=card), \
+             patch.object(repositories, "linked_entry_access", return_value=[
+                 {"display_value": "60123"}, {"display_value": "60456"}]) as lookup:
+            self.assertIsNone(workflow.resolve_theft_action_fallback_phone(db, 10))
+            self.assertEqual(workflow.resolve_theft_action_fallback_phone(db, 10, "60456"), "60456")
+            lookup.assert_called_with(db, card)
+            lookup.return_value = [{"display_value": "60123"}]
+            with self.assertRaisesRegex(ValueError, "not linked"):
+                workflow.resolve_theft_action_fallback_phone(db, 10, "60456")
+
     def test_phone_identity_resolves_qrentry_not_phone_access_row(self):
         db = Mock()
         db.execute.return_value.mappings.return_value.first.return_value = {
@@ -123,7 +153,7 @@ class TheftWorksheetTests(unittest.TestCase):
     def test_paid_sen_becomes_ringgit_and_saved_items_are_loaded(self):
         saved = {"line_items": [{"name": "Bottle", "barcode": "123", "price": 2.5, "quantity": 1}]}
         with patch.object(workflow, "_get_session_entry_identity", return_value=("credit_card", 12)), \
-             patch.object(repositories, "get_credit_card_entry_identity", return_value={"fingerprint": "test-fingerprint"}), \
+             patch.object(repositories, "get_credit_card_entry_identity", return_value={"fingerprint": "test-fingerprint", "customer_stripe_id": "cus_example"}), \
              patch.object(repositories, "get_session", return_value={"result_summary": {"theft_worksheet": saved}}), \
              patch.object(repositories, "list_theft_actions_for_session", return_value=[]), \
              patch.object(repositories, "has_successful_theft_action", return_value=False), \
@@ -131,13 +161,13 @@ class TheftWorksheetTests(unittest.TestCase):
             result = workflow.get_theft_action_worksheet(Mock(), 2115)
         self.assertEqual(result["paid_total_amount"], 7.5)
         self.assertEqual(result["identity"]["fingerprint"], "test-fingerprint")
+        self.assertEqual(result["identity"]["stripe_customer_id"], "cus_example")
         self.assertEqual(result["saved_worksheet"], saved)
 
     def test_save_persists_without_stripe_or_whatsapp(self):
         payload = TheftWorksheetRequest(line_items=[{"name": "Bottle", "barcode": "0123", "price": 7.5, "quantity": 2}])
         with patch.object(repositories, "lock_theft_receipt_session", return_value=self.visit()), \
              patch.object(repositories, "save_theft_worksheet") as save, \
-             patch.object(workflow, "_stripe_post") as stripe, \
              patch.object(workflow, "trigger_theft_action_whatsapp") as whatsapp:
             db = Mock()
             db.execute.return_value.first.return_value = None
@@ -146,7 +176,6 @@ class TheftWorksheetTests(unittest.TestCase):
         self.assertEqual(result["status"], "saved")
         self.assertFalse(result["charged"])
         self.assertEqual(save.call_args.args[2]["line_items"][0]["price"], 7.5)
-        stripe.assert_not_called()
         whatsapp.assert_not_called()
 
     def visit(self, receipt=None):
@@ -257,20 +286,51 @@ class TheftWorksheetTests(unittest.TestCase):
         self.assertEqual(json.loads(params["worksheet"]), {"line_items": []})
         db.commit.assert_called_once()
 
-    def test_explicit_charge_records_sen_but_action_audit_keeps_ringgit(self):
-        with patch.object(repositories, "has_successful_theft_action", return_value=False), \
-             patch.object(workflow, "_get_session_entry_identity", return_value=("credit_card", 12)), \
-             patch.object(repositories, "get_credit_card_entry_identity", return_value={
-                 "payment_method_id": "pm_test", "customer_stripe_id": "cus_test"}), \
-             patch.object(repositories, "create_theft_action", return_value={"id": 1}) as action, \
-             patch.object(workflow, "_stripe_post", return_value={"status": "succeeded", "id": "pi_test"}) as stripe, \
-             patch.object(repositories, "create_transaction", return_value=2) as transaction, \
-             patch.object(repositories, "update_theft_action", return_value={"status": "success"}):
-            workflow.trigger_theft_action_charge(Mock(), session_id=2115,
-                line_items=[{"name": "Bottle", "price": 7.5, "quantity": 1}])
-        self.assertEqual(action.call_args.args[1]["amount"], 7.5)
-        self.assertEqual(stripe.call_args.args[1]["amount"], 750)
-        self.assertEqual(transaction.call_args.args[2]["total_amount"], 750)
+    def test_no_receipt_blocks_whatsapp(self):
+        with patch.object(repositories, "lock_theft_receipt_session", return_value=self.visit()), \
+             patch.object(workflow, "_whatsapp_send_text_message") as whatsapp:
+            with self.assertRaisesRegex(ValueError, "Save the items"):
+                workflow.trigger_theft_action_whatsapp(Mock(), session_id=1, saved_at="old", expected_total=750, message_text="test")
+            whatsapp.assert_not_called()
+
+    def test_check_details_fees_total_and_duplicate_attempts(self):
+        db = Mock()
+        sheet = {"receipt_number": "TFT1", "saved_at": "now", "apply_surcharge": True, "apply_flat_fee": True,
+                 "line_items": [{"row_id": 7, "name": "Can", "barcode": "123", "price": 7.5, "quantity": 1}]}
+        result = db.execute.return_value
+        result.first.return_value = None
+        rows = result.mappings.return_value.all
+        rows.return_value = []
+        with patch.object(repositories, "lock_theft_receipt_session", return_value={**self.visit(), "worksheet": sheet}), \
+             patch.object(theft_receipts, "payments", return_value=[]) as history:
+            def check(total=1363):
+                return theft_receipts.require_saved(db, 1, "now", total, "stripe_charge")
+            with self.assertRaises(ValueError):
+                check()
+            rows.return_value = [dict(RowID=7, barcode="123", text="Can", price=750, quantity=1,
+                                      subtotal=750, beforetotal=750, total=1363)]
+            self.assertEqual(check(), (sheet, 1363))
+            history.return_value = [{"amount_sen": 500}]
+            with self.assertRaisesRegex(ValueError, "balance"):
+                check()
+            self.assertEqual(theft_receipts.require_saved(db, 1, "now", 1363, "stripe_charge", 500)[1], 863)
+            with self.assertRaisesRegex(ValueError, "latest receipt"):
+                theft_receipts.require_saved(db, 1, "old", 1363, "stripe_charge")
+            with self.assertRaises(ValueError):
+                check(750)
+            result.first.return_value = (12,)
+            with self.assertRaisesRegex(ValueError, "pending"):
+                check()
+            result.first.return_value = None
+            rows.return_value[0]["barcode"] = "changed"
+            with self.assertRaises(ValueError):
+                check()
+
+    def test_no_stripe_charge_route_or_sender(self):
+        from app.routers.theft_actions import router
+        self.assertFalse(any(route.path.endswith("/charge") for route in router.routes))
+        self.assertFalse(hasattr(workflow, "trigger_theft_action_charge"))
+        self.assertFalse(hasattr(workflow, "_stripe_post"))
 
     def test_invalid_prices_or_quantities_are_rejected(self):
         for values in ({"price": -1}, {"price": float("nan")}, {"quantity": 0}, {"quantity": 1.5}, {"name": ""}):

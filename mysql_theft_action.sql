@@ -1,11 +1,6 @@
 -- Theft Action (Beta): audit trail for a human-triggered Stripe charge or
 -- WhatsApp message sent against a session whose kiosk analysis detected
--- theft. Every attempt gets its own row - this is both the audit log and
--- the idempotency guard (the app checks for an existing 'success' row of
--- the same action_type before allowing another charge attempt for the same
--- session). Deliberately NEVER triggered automatically - see
--- workflow_service.trigger_theft_action_charge/trigger_theft_action_whatsapp,
--- both of which require an explicit human confirmation from the dashboard.
+-- theft. Stripe rows are retained for history only. TDS does not charge cards.
 CREATE TABLE IF NOT EXISTS sesamedb.tds_theft_action (
     id BIGINT AUTO_INCREMENT PRIMARY KEY,
     session_id BIGINT NOT NULL,

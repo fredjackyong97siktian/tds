@@ -180,7 +180,6 @@ class Settings(BaseSettings):
     stripe_secret_key: str | None = None
     stripe_api_base_url: str = "https://api.stripe.com/v1"
     stripe_lookup_timeout_seconds: int = 12
-    stripe_charge_timeout_seconds: int = 30
     # entrylink connects a credit-card entry (fingerprintId) to a phone entry
     # (phonenumberId) for the same customer - used as the Theft Action's
     # fallback contact path when a Stripe charge fails and no other recourse

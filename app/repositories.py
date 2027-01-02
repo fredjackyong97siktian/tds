@@ -211,38 +211,26 @@ def get_credit_card_entry_identity(db: Session, credit_card_entry_id: Any) -> di
     }
 
 
-def get_theft_action_fallback_phone_number(db: Session, *, fingerprint_entry_id: Any) -> str | None:
-    """entrylink connects a credit-card entry (fingerprintId) to a phone
-    entry (phonenumberId) for the same customer - used by the Theft Action
-    flow when a Stripe charge fails and there's no other recourse but to try
-    WhatsApp instead, IF this customer happens to have a linked phone number
-    on file at all. Returns None (not an error) when no link exists - the
-    caller should then report the Stripe failure with no further recourse,
-    exactly as decided: "if no [link], nothing can do, just give the outcome
-    of the Stripe [call]".
-    """
-    entrylink_table = settings.entrylink_table_name
-    fingerprint_column = settings.entrylink_fingerprint_id_column
-    phonenumber_column = settings.entrylink_phonenumber_id_column
-    try:
-        row = db.execute(
-            text(
-                f"""
-                select {phonenumber_column} as phonenumber_id
-                from {entrylink_table}
-                where cast({fingerprint_column} as char) = :fingerprint_entry_id
-                limit 1
-                """
-            ),
-            {"fingerprint_entry_id": str(fingerprint_entry_id)},
-        ).mappings().first()
-    except SQLAlchemyError:
-        row = None
-    if not row or row.get("phonenumber_id") is None:
-        return None
-    return _resolve_entry_source_value(
-        db, source=_whitelist_source_config("qrentry"), entry_id=row["phonenumber_id"]
-    )
+def linked_entry_access(db: Session, access: dict[str, Any]) -> list[dict[str, Any]]:
+    if not access.get("entry_id"):
+        return []
+    card = access["method"] == "entrylogs"
+    target = "qrentry" if card else "entrylogs"
+    source = _whitelist_source_config(target)
+    origin = settings.entrylink_fingerprint_id_column
+    linked = settings.entrylink_phonenumber_id_column
+    if not card:
+        origin, linked = linked, origin
+    rows = _fetch_all_dicts(db.execute(text(f"""
+        select distinct cast(a.{source['id_column']} as char) as entry_id,
+               cast(a.{source['display_column']} as char) as display_value,
+               upper(cast(a.status as char)) as status
+        from {settings.entrylink_table_name} l
+        join {source['table_name']} a on a.{source['id_column']} = l.{linked}
+        where l.{origin} = :entry_id and a.{source['display_column']} is not null
+        order by entry_id
+    """), {"entry_id": access["entry_id"]}))
+    return [{**row, "method": target} for row in rows if str(row["display_value"]).strip()]
 
 
 def _resolve_trigger_entry_identity(
@@ -5772,7 +5760,8 @@ def lock_theft_receipt_session(db: Session, session_id: int) -> dict[str, Any]:
     # Serialize saves without requiring write privileges on the read-only joins.
     row = db.execute(text(f"""
         select s.location_id, e.trigger_time, l.{_quote_identifier(settings.location_name_column)} as location_name,
-               json_unquote(json_extract(s.result_summary, '$.theft_worksheet.receipt_number')) as receipt_number
+               json_unquote(json_extract(s.result_summary, '$.theft_worksheet.receipt_number')) as receipt_number,
+               json_extract(s.result_summary, '$.theft_worksheet') as worksheet
         from {_table('session')} s
         join {_table('trigger_event')} e on e.id=s.entry_trigger_id and e.location_id=s.location_id
         join {_quote_identifier(settings.location_table_name)} l on l.{_quote_identifier(settings.location_id_column)}=s.location_id
@@ -6228,7 +6217,7 @@ def list_non_paid_transactions_for_session_window(
             select t.*
             from {transaction_table} t
             where t.{location_id_column} = :location_id
-              and coalesce(t.{transaction_status_column}, '') not in (:paid_status, 'theft_pending')
+              and coalesce(t.{transaction_status_column}, '') not in (:paid_status, 'theft_pending', 'theft_paid')
               and t.{transaction_time_column} between :start_time and :end_time
             order by t.{transaction_time_column} asc, t.{transaction_id_column} asc
             """
@@ -7209,7 +7198,7 @@ def has_successful_theft_action(db: Session, *, session_id: int, action_type: st
     return row is not None
 
 
-def create_transaction(db: Session, session_id: int, payload: Mapping[str, Any]) -> int:
+def create_transaction(db: Session, session_id: int, payload: Mapping[str, Any], *, commit: bool = True) -> int:
     transaction_table = _table("session_transaction")
     result = db.execute(
         text(
@@ -7228,7 +7217,8 @@ def create_transaction(db: Session, session_id: int, payload: Mapping[str, Any])
             "raw_payload": _json_dumps(payload.get("raw_payload")) if payload.get("raw_payload") is not None else None,
         },
     )
-    db.commit()
+    if commit:
+        db.commit()
     inserted_id = getattr(result, "lastrowid", None)
     if inserted_id is None:
         row = db.execute(text("select last_insert_id()")).first()
