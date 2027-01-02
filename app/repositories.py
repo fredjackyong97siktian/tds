@@ -176,25 +176,9 @@ def _resolve_entry_source_row(
 
 
 def get_phone_entry_identity(db: Session, phone_entry_id: Any) -> dict[str, Any] | None:
-    source = _whitelist_source_config("qrentry")
+    # Trigger phone IDs reference qrentry, not phonenumber access-control IDs.
+    source = _confidence_customer_source("phone")
     row = _resolve_entry_source_row(db, source=source, entry_id=phone_entry_id)
-    if row is None:
-        try:
-            fallback_row = db.execute(
-                text(
-                    """
-                    select id, participantId
-                    from qrentry
-                    where cast(id as char) = :entry_id
-                       or cast(participantId as char) = :entry_id
-                    limit 1
-                    """
-                ),
-                {"entry_id": str(phone_entry_id)},
-            ).mappings().first()
-        except SQLAlchemyError:
-            fallback_row = None
-        row = dict(fallback_row) if fallback_row else None
     if row is None:
         return None
     return {
@@ -268,9 +252,8 @@ def _resolve_trigger_entry_identity(
     credit_card_entry_id: Any | None,
 ) -> tuple[str | None, str | None]:
     if phone_entry_id is not None:
-        source = _whitelist_source_config("qrentry")
-        resolved_value = _resolve_entry_source_value(db, source=source, entry_id=phone_entry_id)
-        return "Phone Number", resolved_value if resolved_value is not None else str(phone_entry_id)
+        identity = get_phone_entry_identity(db, phone_entry_id)
+        return "Phone Number", identity.get("phone_number") if identity else None
 
     if credit_card_entry_id is not None:
         identity = get_credit_card_entry_identity(db, credit_card_entry_id)
@@ -1165,6 +1148,22 @@ def list_blocked_entries(db: Session) -> list[dict[str, Any]]:
         )
         rows.extend(_fetch_all_dicts(result))
     return rows
+
+
+def get_phone_access_status(db: Session, phone_number: str) -> dict[str, Any] | None:
+    source = _whitelist_source_config("qrentry")
+    normalized = _normalize_international_phone_number(phone_number)
+    rows = _fetch_all_dicts(db.execute(text(f"""
+        select cast({source['id_column']} as char) as entry_id,
+               cast({source['display_column']} as char) as display_value,
+               upper(cast(status as char)) as status
+        from {source['table_name']}
+        where replace(trim(cast({source['display_column']} as char)), '+', '')=:phone_number
+        limit 2
+    """), {"phone_number": normalized}))
+    if len(rows) > 1:
+        raise ValueError("Multiple access-control records match this phone number. Resolve the duplicate records before changing access.")
+    return {**rows[0], "method": "qrentry"} if rows else None
 
 
 def get_card_access_status(db: Session, fingerprint: str) -> dict[str, Any] | None:

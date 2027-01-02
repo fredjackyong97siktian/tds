@@ -12,6 +12,52 @@ from app.services import workflow_service as workflow
 
 
 class TheftWorksheetTests(unittest.TestCase):
+    def test_phone_identity_resolves_qrentry_not_phone_access_row(self):
+        db = Mock()
+        db.execute.return_value.mappings.return_value.first.return_value = {
+            "id": 456, "participantId": "60123456789"}
+        with patch.object(repositories, "_whitelist_source_config") as access_config:
+            identity = repositories.get_phone_entry_identity(db, 456)
+        sql, params = db.execute.call_args.args
+        self.assertIn("from qrentry", str(sql))
+        self.assertNotIn("from phonenumber", str(sql))
+        self.assertEqual(params["entry_id"], "456")
+        self.assertEqual(identity["phone_number"], "60123456789")
+        access_config.assert_not_called()
+
+    def test_phone_access_matches_number_and_returns_phone_access_row_id(self):
+        db = Mock()
+        db.execute.return_value.mappings.return_value.all.return_value = [
+            {"entry_id": "7", "display_value": "60123456789", "status": "BLOCKED"}]
+        result = repositories.get_phone_access_status(db, "+60123456789")
+        sql, params = db.execute.call_args.args
+        self.assertIn("from phonenumber", str(sql))
+        self.assertIn("participantId", str(sql))
+        self.assertEqual(params, {"phone_number": "60123456789"})
+        self.assertEqual(result["entry_id"], "7")
+        self.assertEqual(result["method"], "qrentry")
+        db.commit.assert_not_called()
+
+    def test_phone_session_uses_qr_identity_and_not_the_entry_record_id_for_updates(self):
+        with patch.object(workflow, "_get_session_entry_identity", return_value=("phone", 456)), \
+             patch.object(repositories, "get_phone_entry_identity", return_value={"phone_number": "60123456789"}), \
+             patch.object(repositories, "get_phone_access_status", return_value={"entry_id": "7", "method": "qrentry", "status": "ACCESS"}) as access:
+            result = workflow.get_theft_action_access(Mock(), 2115)
+        self.assertEqual(access.call_args.args[1], "60123456789")
+        self.assertEqual(result["entry_id"], "7")
+
+    def test_phone_demand_is_rejected_on_server_without_database_write(self):
+        db = Mock()
+        with self.assertRaisesRegex(ValueError, "ACCESS, BLOCKED"):
+            repositories.update_entry_status(db, method="qrentry", entry_id="7", status_value="DEMANDING")
+        db.execute.assert_not_called()
+
+    def test_duplicate_phone_access_records_disable_actions(self):
+        db = Mock()
+        db.execute.return_value.mappings.return_value.all.return_value = [{"entry_id": "7"}, {"entry_id": "8"}]
+        with self.assertRaisesRegex(ValueError, "Multiple access-control records"):
+            repositories.get_phone_access_status(db, "60123456789")
+
     def test_access_status_matches_fingerprint_value_and_returns_access_row_id(self):
         db = Mock()
         db.execute.return_value.mappings.return_value.all.return_value = [

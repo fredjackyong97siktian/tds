@@ -9926,8 +9926,15 @@ def _get_session_entry_identity(db: Session, session_id: int) -> tuple[str | Non
 
 def get_theft_action_access(db: Session, session_id: int) -> dict[str, Any]:
     identity_type, entry_id = _get_session_entry_identity(db, session_id)
+    if identity_type == "phone" and entry_id is not None:
+        identity = repositories.get_phone_entry_identity(db, entry_id) or {}
+        phone_number = identity.get("phone_number")
+        if not phone_number:
+            return {"entry_id": None, "status": None, "message": "No phone number was recorded for this entry."}
+        access = repositories.get_phone_access_status(db, str(phone_number))
+        return access or {"entry_id": None, "status": None, "message": "No phone access-control record was found."}
     if identity_type != "credit_card" or entry_id is None:
-        return {"entry_id": None, "status": None, "message": "This visit has no credit-card entry."}
+        return {"entry_id": None, "status": None, "message": "This visit has no entry identity."}
     identity = repositories.get_credit_card_entry_identity(db, entry_id) or {}
     fingerprint = identity.get("fingerprint")
     if not fingerprint:
