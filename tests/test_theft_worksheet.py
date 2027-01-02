@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 import unittest
 from unittest.mock import Mock, patch
 from fastapi import HTTPException
@@ -133,17 +134,101 @@ class TheftWorksheetTests(unittest.TestCase):
         self.assertEqual(result["saved_worksheet"], saved)
 
     def test_save_persists_without_stripe_or_whatsapp(self):
-        payload = TheftWorksheetRequest(line_items=[{"name": "Bottle", "price": 7.5, "quantity": 2}])
-        with patch.object(repositories, "get_session", return_value={"id": 2115}), \
+        payload = TheftWorksheetRequest(line_items=[{"name": "Bottle", "barcode": "0123", "price": 7.5, "quantity": 2}])
+        with patch.object(repositories, "lock_theft_receipt_session", return_value=self.visit()), \
              patch.object(repositories, "save_theft_worksheet") as save, \
              patch.object(workflow, "_stripe_post") as stripe, \
              patch.object(workflow, "trigger_theft_action_whatsapp") as whatsapp:
-            result = save_worksheet(2115, payload, Mock())
+            db = Mock()
+            db.execute.return_value.first.return_value = None
+            db.execute.return_value.lastrowid = 7
+            result = save_worksheet(2115, payload, db)
         self.assertEqual(result["status"], "saved")
         self.assertFalse(result["charged"])
         self.assertEqual(save.call_args.args[2]["line_items"][0]["price"], 7.5)
         stripe.assert_not_called()
         whatsapp.assert_not_called()
+
+    def visit(self, receipt=None):
+        return {"location_id": 2, "location_name": "Edumetro, Subang",
+                "trigger_time": datetime(2026, 12, 31, 3, 53, 4), "receipt_number": receipt}
+
+    def test_receipt_and_worksheet_commit_together(self):
+        db = Mock()
+        db.execute.side_effect = [Mock(**{"first.return_value": None}), Mock(), Mock(lastrowid=7), Mock(lastrowid=8), Mock()]
+        payload = TheftWorksheetRequest(line_items=[
+            {"name": "Bottle", "barcode": "0123", "price": 16.90, "quantity": 2},
+            {"name": "Can", "barcode": "456", "price": 7.50, "quantity": 1}])
+        with patch.object(repositories, "lock_theft_receipt_session", return_value=self.visit()):
+            result = save_worksheet(2115, payload, db)
+        _, header, details, _, worksheet = db.execute.call_args_list
+        saved = json.loads(worksheet.args[1]["worksheet"])
+        self.assertEqual([line["row_id"] for line in saved["line_items"]], [7, 8])
+        self.assertEqual(result["worksheet"], saved)
+        self.assertNotIn("status", str(details.args[0]))
+        self.assertIn("`text`", str(details.args[0]))
+        self.assertIn("theftTime", str(details.args[0]))
+        self.assertEqual(header.args[1]["epoch"], "1798660384")
+        self.assertIn("theft_pending", str(header.args[0]))
+        self.assertEqual(header.args[1]["machine"], "Edumetro")
+        self.assertEqual(header.args[1]["before"], 4130)
+        self.assertEqual(header.args[1]["total"], 4130)
+        self.assertEqual(header.args[1]["entered"], datetime(2026, 12, 30, 19, 53, 4))
+        self.assertEqual(result["receipt_number"], "TFT20261231035304")
+        self.assertEqual(details.args[1], {"barcode": "0123", "name": "Bottle", "price": 1690, "quantity": 2,
+                         "entered": header.args[1]["entered"],
+                         "subtotal": 3380, "receipt": result["receipt_number"]})
+        self.assertEqual(json.loads(worksheet.args[1]["worksheet"])["receipt_number"], result["receipt_number"])
+        db.commit.assert_called_once()
+
+    def test_edit_only_linked_pending_receipt(self):
+        for status in ("paid", "theft_pending"):
+            db = Mock()
+            db.execute.return_value.mappings.return_value.one_or_none.return_value = {"locationId": 2, "status": status}
+            db.execute.return_value.scalars.return_value.all.return_value = [7]
+            db.execute.return_value.lastrowid = 8
+            payload = TheftWorksheetRequest(line_items=[{"row_id": 7, "name": "Can", "barcode": "456", "price": 7.50},
+                                                       {"name": "Bottle", "barcode": "789", "price": 2}])
+            with patch.object(repositories, "lock_theft_receipt_session", return_value=self.visit("TFT20261231035304")):
+                if status == "paid":
+                    with self.assertRaises(HTTPException) as error:
+                        save_worksheet(2115, payload, db)
+                    self.assertEqual(error.exception.status_code, 409)
+                    db.commit.assert_not_called()
+                    db.rollback.assert_called_once()
+                else:
+                    result = save_worksheet(2115, payload, db)
+                    sql = " ".join(str(call.args[0]).lower() for call in db.execute.call_args_list)
+                    self.assertNotIn("delete", sql)
+                    self.assertIn("update `sesamedb`.`transactiondetail`", sql)
+                    self.assertEqual(sql.count("insert into"), 1)
+                    self.assertEqual([item["row_id"] for item in result["worksheet"]["line_items"]], [7, 8])
+                    self.assertEqual(db.execute.call_args_list[2].args[1]["total"], 950)
+                    db.commit.assert_called_once()
+
+    def test_reject_removed_foreign_or_repeated_items_before_writes(self):
+        for ids in ([7], [7, 99], [7, 8, 8], [None]):
+            with self.subTest(ids=ids):
+                db = Mock()
+                db.execute.return_value.mappings.return_value.one_or_none.return_value = {"locationId": 2, "status": "theft_pending"}
+                db.execute.return_value.scalars.return_value.all.return_value = [7, 8]
+                payload = TheftWorksheetRequest(line_items=[
+                    {"row_id": key, "name": "Can", "barcode": "456", "price": 5} for key in ids])
+                with patch.object(repositories, "lock_theft_receipt_session", return_value=self.visit("TFT20261231035304")), self.assertRaises(HTTPException) as error:
+                    save_worksheet(2115, payload, db)
+                self.assertEqual(error.exception.status_code, 409)
+                self.assertTrue(all(str(call.args[0]).startswith("select") for call in db.execute.call_args_list))
+                db.rollback.assert_called_once()
+
+    def test_detail_failure_rolls_back_header(self):
+        db = Mock()
+        db.execute.side_effect = [Mock(**{"first.return_value": None}), Mock(), OperationalError("sql", {}, Exception(1142, "permission"))]
+        payload = TheftWorksheetRequest(line_items=[{"name": "Can", "barcode": "456", "price": 7.50}])
+        with patch.object(repositories, "lock_theft_receipt_session", return_value=self.visit()), \
+             patch("app.routers.theft_actions.logger.exception"), self.assertRaises(HTTPException):
+            save_worksheet(2115, payload, db)
+        db.rollback.assert_called_once()
+        db.commit.assert_not_called()
 
     def test_only_worksheet_json_path_is_written(self):
         db = Mock()

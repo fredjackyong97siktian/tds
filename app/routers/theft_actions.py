@@ -7,7 +7,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from ..db import get_transaction_db
-from ..services import workflow_service
+from ..services import workflow_service, theft_receipts
 from .. import repositories
 
 
@@ -22,8 +22,12 @@ class TheftActionLineItem(BaseModel):
     quantity: int = Field(default=1, ge=1, le=10000)
 
 
+class WorksheetLineItem(TheftActionLineItem):
+    row_id: int | None = Field(default=None, gt=0, strict=True)
+
+
 class TheftWorksheetRequest(BaseModel):
-    line_items: list[TheftActionLineItem] = Field(min_length=1, max_length=100)
+    line_items: list[WorksheetLineItem] = Field(min_length=1, max_length=100)
     apply_surcharge: bool = False
     apply_flat_fee: bool = False
 
@@ -67,15 +71,25 @@ def get_fallback_phone(session_id: int, db: Session = Depends(get_transaction_db
 @router.put("/worksheet")
 def save_worksheet(session_id: int, payload: TheftWorksheetRequest, db: Session = Depends(get_transaction_db)) -> dict:
     try:
-        if not repositories.get_session(db, session_id).get("id"):
-            raise ValueError(f"Session {session_id} was not found.")
         worksheet = {**payload.model_dump(), "saved_at": datetime.now(timezone.utc).isoformat()}
-        if any(not item.name.strip() for item in payload.line_items):
-            raise HTTPException(status_code=422, detail="Item names cannot be blank.")
+        worksheet["receipt_number"] = theft_receipts.write_pending(db, session_id, worksheet)
         repositories.save_theft_worksheet(db, session_id, worksheet)
-        return {"status": "saved", "worksheet": worksheet, "charged": False}
+        return {"status": "saved", "worksheet": worksheet, "charged": False,
+                "receipt_number": worksheet["receipt_number"]}
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except theft_receipts.ReceiptConflict as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except SQLAlchemyError as exc:
+        db.rollback()
+        code = getattr(getattr(exc, "orig", None), "args", (None,))[0]
+        logger.exception("Pending theft receipt failed: session_id=%s", session_id)
+        if code == 1062:
+            raise HTTPException(status_code=409, detail="Duplicate receipt or item. Check the existing receipt before retrying.") from exc
+        reason = "Check write permissions on transaction and transactionDetail." if code in (1142, 1143) else "Check the API logs."
+        raise HTTPException(status_code=503, detail=f"Receipt save failed (MySQL {code}). {reason}") from exc
 
 
 @router.get("/products")

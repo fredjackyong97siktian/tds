@@ -5768,6 +5768,20 @@ def get_transaction_total_amount(db: Session, session_id: int) -> float:
     return float(row["transaction_total_amount"] or 0)
 
 
+def lock_theft_receipt_session(db: Session, session_id: int) -> dict[str, Any]:
+    row = db.execute(text(f"""
+        select s.location_id, e.trigger_time, l.{_quote_identifier(settings.location_name_column)} as location_name,
+               json_unquote(json_extract(s.result_summary, '$.theft_worksheet.receipt_number')) as receipt_number
+        from {_table('session')} s
+        join {_table('trigger_event')} e on e.id=s.entry_trigger_id and e.location_id=s.location_id
+        join {_quote_identifier(settings.location_table_name)} l on l.{_quote_identifier(settings.location_id_column)}=s.location_id
+        where s.id=:session_id for update
+    """), {"session_id": session_id}).mappings().first()
+    if not row:
+        raise ValueError("Session, entry trigger or location not found.")
+    return dict(row)
+
+
 def save_theft_worksheet(db: Session, session_id: int, worksheet: Mapping[str, Any]) -> None:
     # Update only this JSON path so detection/worker state is not overwritten.
     db.execute(text(f"""update {_table('session')}
@@ -6213,7 +6227,7 @@ def list_non_paid_transactions_for_session_window(
             select t.*
             from {transaction_table} t
             where t.{location_id_column} = :location_id
-              and coalesce(t.{transaction_status_column}, '') <> :paid_status
+              and coalesce(t.{transaction_status_column}, '') not in (:paid_status, 'theft_pending')
               and t.{transaction_time_column} between :start_time and :end_time
             order by t.{transaction_time_column} asc, t.{transaction_id_column} asc
             """
