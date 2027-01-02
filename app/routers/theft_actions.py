@@ -1,4 +1,5 @@
 import logging
+import re
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -88,7 +89,16 @@ def save_worksheet(session_id: int, payload: TheftWorksheetRequest, db: Session 
         logger.exception("Pending theft receipt failed: session_id=%s", session_id)
         if code == 1062:
             raise HTTPException(status_code=409, detail="Duplicate receipt or item. Check the existing receipt before retrying.") from exc
-        reason = "Check write permissions on transaction and transactionDetail." if code in (1142, 1143) else "Check the API logs."
+        reason = "Check the API logs."
+        if code in (1142, 1143):
+            reason = "Permission denied. Check the API logs for the affected table."
+            denied = re.match(
+                r"^(SELECT|UPDATE|INSERT|LOCK TABLES) command denied .*?for table ['`]?([\w.]+)['`]?\s*$",
+                str(exc.orig.args[1]) if len(exc.orig.args) > 1 else "",
+                re.IGNORECASE,
+            )
+            if denied:
+                reason = f"{denied[1]} denied on table {denied[2]}."
         raise HTTPException(status_code=503, detail=f"Receipt save failed (MySQL {code}). {reason}") from exc
 
 

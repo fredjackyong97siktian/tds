@@ -5769,13 +5769,14 @@ def get_transaction_total_amount(db: Session, session_id: int) -> float:
 
 
 def lock_theft_receipt_session(db: Session, session_id: int) -> dict[str, Any]:
+    # Serialize saves without requiring write privileges on the read-only joins.
     row = db.execute(text(f"""
         select s.location_id, e.trigger_time, l.{_quote_identifier(settings.location_name_column)} as location_name,
                json_unquote(json_extract(s.result_summary, '$.theft_worksheet.receipt_number')) as receipt_number
         from {_table('session')} s
         join {_table('trigger_event')} e on e.id=s.entry_trigger_id and e.location_id=s.location_id
         join {_quote_identifier(settings.location_table_name)} l on l.{_quote_identifier(settings.location_id_column)}=s.location_id
-        where s.id=:session_id for update
+        where s.id=:session_id for update of s
     """), {"session_id": session_id}).mappings().first()
     if not row:
         raise ValueError("Session, entry trigger or location not found.")

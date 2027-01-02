@@ -220,6 +220,23 @@ class TheftWorksheetTests(unittest.TestCase):
                 self.assertTrue(all(str(call.args[0]).startswith("select") for call in db.execute.call_args_list))
                 db.rollback.assert_called_once()
 
+    def test_receipt_locks_only_session(self):
+        db = Mock()
+        db.execute.return_value.mappings.return_value.first.return_value = self.visit()
+        repositories.lock_theft_receipt_session(db, 2115)
+        self.assertTrue(str(db.execute.call_args.args[0]).strip().lower().endswith("for update of s"))
+
+    def test_permission_error_reports_table_without_account(self):
+        db = Mock()
+        message = "UPDATE command denied to user 'private'@'host' for table 'tds_session'"
+        db.execute.side_effect = OperationalError("sql", {}, Exception(1142, message))
+        payload = TheftWorksheetRequest(line_items=[{"name": "Can", "barcode": "456", "price": 7.50}])
+        with patch("app.routers.theft_actions.logger.exception"), self.assertRaises(HTTPException) as error:
+            save_worksheet(2115, payload, db)
+        self.assertIn("UPDATE denied on table tds_session", error.exception.detail)
+        self.assertNotIn("private", error.exception.detail)
+        db.rollback.assert_called_once()
+
     def test_detail_failure_rolls_back_header(self):
         db = Mock()
         db.execute.side_effect = [Mock(**{"first.return_value": None}), Mock(), OperationalError("sql", {}, Exception(1142, "permission"))]
